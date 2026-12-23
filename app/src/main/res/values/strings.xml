@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">DriveCue</string>
+    <string name="nav_home">Cockpit</string>
+    <string name="nav_drive">Drive</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_settings">Setup</string>
+
+    <string name="notification_channel_name">Drive Prompt</string>
+    <string name="notification_channel_desc">Alerts when a paired car Bluetooth device connects to ask what you want to listen to.</string>
+    <string name="notification_bt_connected_title">Connected to %1$s</string>
+    <string name="notification_bt_connected_body">Tap to choose music, podcasts, or an audiobook hands-free.</string>
+    <string name="notification_action_start">Start Voice</string>
+    <string name="notification_action_dismiss">Dismiss</string>
+    <string name="notification_active_session">DriveCue voice prompt active</string>
+
+    <string name="category_music">Music</string>
+    <string name="category_podcasts">Podcasts</string>
+    <string name="category_audiobooks">Audiobooks</string>
+
+    <string name="hero_status_active">Auto-trigger armed</string>
+    <string name="hero_status_paused">Auto-trigger paused</string>
+    <string name="hero_idle_badge">0% idle polling</string>
+    <string name="start_drive_session">Start Drive Prompt</string>
+    <string name="test_voice_greeting">Test Voice</string>
+
+    <string name="cd_cockpit_hero">Dark car dashboard illuminated with amber and teal ambient sound waves</string>
+    <string name="cd_bluetooth_car">Car emitting wireless amber and teal audio waves</string>
+    <string name="cd_waveform">Live audio voice indicator</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_refresh">Refresh list</string>
+    <string name="cd_repeat_prompt">Repeat spoken prompt</string>
+    <string name="cd_listen_now">Listen for voice command</string>
+    <string name="cd_cancel_session">End drive session</string>
+</resources>

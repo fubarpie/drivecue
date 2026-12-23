@@ -1,0 +1,6 @@
+{
+  "name": "DriveCue",
+  "description": "Hands-free Bluetooth car audio launcher that prompts via system TTS and integrates with Plexamp, AntennaPod, Absorb, and Android Auto media apps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
