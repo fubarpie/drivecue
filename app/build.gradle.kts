@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.StringReader
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -8,6 +10,25 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val versionPropsText = providers.fileContents(
+  rootProject.layout.projectDirectory.file("version.properties")
+).asText.orNull
+val versionProps = Properties().apply {
+  if (!versionPropsText.isNullOrBlank()) {
+    load(StringReader(versionPropsText))
+  }
+}
+val verMajor = versionProps.getProperty("VERSION_MAJOR", "1").trim().toIntOrNull() ?: 1
+val verMinor = versionProps.getProperty("VERSION_MINOR", "1").trim().toIntOrNull() ?: 1
+val verPatch = versionProps.getProperty("VERSION_PATCH", "0").trim().toIntOrNull() ?: 0
+val defaultVersionName = "$verMajor.$verMinor.$verPatch"
+val defaultVersionCode = verMajor * 10000 + verMinor * 100 + verPatch
+
+val resolvedVersionName = providers.gradleProperty("appVersionName").orNull?.takeIf { it.isNotBlank() }
+  ?: defaultVersionName
+val resolvedVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull()
+  ?: defaultVersionCode
+
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
@@ -16,8 +37,8 @@ android {
     applicationId = "com.aistudio.drivecue.vkwmrx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

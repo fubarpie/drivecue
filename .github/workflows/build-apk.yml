@@ -28,24 +28,71 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Compute semantic version
+        id: ver
+        run: |
+          set +o pipefail
+          if [ -f version.properties ]; then
+            MAJOR=$(sed -n 's/^VERSION_MAJOR=//p' version.properties | tr -d '\r ')
+            MINOR=$(sed -n 's/^VERSION_MINOR=//p' version.properties | tr -d '\r ')
+            PATCH=$(sed -n 's/^VERSION_PATCH=//p' version.properties | tr -d '\r ')
+          fi
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-1}
+          PATCH=${PATCH:-0}
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            BASE_VER="${TAG_VER%%-*}"
+            if [[ "$BASE_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              MAJOR="${BASH_REMATCH[1]}"
+              MINOR="${BASH_REMATCH[2]}"
+              PATCH="${BASH_REMATCH[3]}"
+            fi
+            VERSION_NAME="$TAG_VER"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            RELEASE_TITLE="DriveCue v${TAG_VER}"
+            IS_PRERELEASE="false"
+          else
+            VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}-build.${GITHUB_RUN_NUMBER}"
+            RELEASE_TAG="v${VERSION_NAME}"
+            RELEASE_TITLE="DriveCue v${VERSION_NAME}"
+            IS_PRERELEASE="false"
+          fi
+
+          # Strictly increasing versionCode > legacy 1 so Android always updates cleanly in place
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH + GITHUB_RUN_NUMBER ))
+          APK_FILENAME="DriveCue-v${VERSION_NAME}-debug.apk"
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_title=${RELEASE_TITLE}" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          echo "Building DriveCue ${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Ensure Android SDK licenses & platform are ready
         run: |
+          set +o pipefail
           SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDK_MANAGER" ]; then
             yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
-            "$SDK_MANAGER" "platforms;android-37" > /dev/null 2>&1 || true
+            "$SDK_MANAGER" "platforms;android-37" || "$SDK_MANAGER" "platforms;android-37.0" || true
           fi
 
       - name: Prepare debug keystore
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
+          set +o pipefail
           if [ -n "$SECRET_KEYSTORE_B64" ]; then
             echo "Restoring debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64"
             printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > debug.keystore
@@ -56,7 +103,15 @@ jobs:
             echo "::error::Neither DEBUG_KEYSTORE_BASE64 secret nor debug.keystore.base64 file found. Refusing to generate a random signing key that would break APK updates."
             exit 1
           fi
-          SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 'SHA256:' | sed 's/.*SHA256: *//')
+          if ! KEYTOOL_OUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>&1); then
+            echo "::error::Restored debug.keystore is invalid or could not be opened with alias androiddebugkey."
+            echo "$KEYTOOL_OUT"
+            exit 1
+          fi
+          SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*//p' | head -n 1)
+          if [ -z "$SHA256" ]; then
+            SHA256="unknown"
+          fi
           echo "KEYSTORE_SHA256=$SHA256" >> "$GITHUB_ENV"
           echo "Using signing key SHA-256: $SHA256"
 
@@ -66,43 +121,51 @@ jobs:
       - name: Build Debug APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          ./gradlew :app:assembleDebug \
+            -PappVersionName="${{ steps.ver.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.ver.outputs.version_code }}" \
+            --no-daemon --stacktrace
 
       - name: Prepare APK asset
         id: apk
         run: |
           APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
           if [ -z "$APK_SRC" ]; then
-            echo "No APK found in app/build/outputs/apk/debug"
+            echo "::error::No APK found in app/build/outputs/apk/debug"
             exit 1
           fi
           mkdir -p release-assets
-          cp "$APK_SRC" "release-assets/DriveCue-debug.apk"
-          ls -lh release-assets/DriveCue-debug.apk
+          DEST="release-assets/${{ steps.ver.outputs.apk_filename }}"
+          cp "$APK_SRC" "$DEST"
+          ls -lh "$DEST"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DriveCue-debug-apk
-          path: release-assets/DriveCue-debug.apk
+          name: DriveCue-v${{ steps.ver.outputs.version_name }}-debug-apk
+          path: release-assets/${{ steps.ver.outputs.apk_filename }}
           retention-days: 30
 
       - name: Publish APK to GitHub Releases
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('DriveCue {0}', github.ref_name) || format('DriveCue Latest Build (#{0})', github.run_number) }}
+          tag_name: ${{ steps.ver.outputs.release_tag }}
+          name: ${{ steps.ver.outputs.release_title }}
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           body: |
-            Automated Android APK build for **DriveCue** from commit `${{ github.sha }}`.
+            Automated Android APK build for **DriveCue**.
 
-            **Signing SHA-256:** `${{ env.KEYSTORE_SHA256 }}`
+            - **Version:** `${{ steps.ver.outputs.version_name }}`
+            - **Version Code:** `${{ steps.ver.outputs.version_code }}`
+            - **Commit:** `${{ github.sha }}`
+            - **Signing SHA-256:** `${{ env.KEYSTORE_SHA256 }}`
 
-            ### Install on your phone
-            1. Download **DriveCue-debug.apk** below.
+            ### Install / Update on your phone
+            1. Download **${{ steps.ver.outputs.apk_filename }}** below.
             2. Open the file and allow installing unknown apps for your browser/Files app if prompted.
-            3. To keep the signing key permanent across future AI Studio syncs, add `DEBUG_KEYSTORE_BASE64` as a GitHub Repository Secret.
-          files: release-assets/DriveCue-debug.apk
+            3. Because every build shares the same signing key and an incremented version code, Android will update DriveCue in place without losing your setup.
+          files: release-assets/${{ steps.ver.outputs.apk_filename }}
           make_latest: true
           target_commitish: ${{ github.sha }}
         env:
