@@ -8,12 +8,16 @@ import android.os.Build
 import android.os.Bundle
 import android.support.v4.media.MediaBrowserCompat
 import android.support.v4.media.session.MediaControllerCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.media.MediaBrowserServiceCompat
+import com.example.data.local.MediaHistoryEntity
 import com.example.data.model.BrowseMediaItem
 import com.example.data.model.CategorySlotConfig
 import com.example.data.model.DiscoveredMediaApp
 import com.example.data.model.MediaCategory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -22,7 +26,7 @@ import kotlin.coroutines.resume
 data class SmartBrowseResult(
     val folderTitle: String,
     val items: List<BrowseMediaItem>,
-    val isPlayableFolder: Boolean = false
+    val isSmartSuggestions: Boolean = false
 )
 
 enum class PodcastBrowseMode {
@@ -33,25 +37,26 @@ enum class PodcastBrowseMode {
 
 /**
  * Integrates with external media apps using Android's MediaBrowserServiceCompat API —
- * the exact same protocol Android Auto and Google Maps use to browse and control
- * Plexamp, AntennaPod, Absorb, and other media apps.
+ * the exact same protocol Android Auto and Google Maps use.
  *
- * Connections are short-lived and disconnected immediately after browsing/playing
- * to preserve battery.
+ * Key design choices:
+ * - Smart multi-level crawling for Plexamp/Music & Absorb/Audiobooks so drivers get
+ *   directly playable picks instead of navigating nested folders by voice.
+ * - Playback confirmation holds the MediaBrowser connection alive until the target app
+ *   reports STATE_PLAYING or STATE_BUFFERING (fixing cold-start drops in AntennaPod!),
+ *   with an automatic play() nudge when a service queues an item without starting audio.
+ * - Still disconnects cleanly right after playback begins for minimal battery draw.
  */
 class MediaBrowserRepository(private val context: Context) {
 
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 6500L
-        private const val LOAD_TIMEOUT_MS = 6000L
+        private const val CONNECT_TIMEOUT_MS = 7000L
+        private const val LOAD_TIMEOUT_MS = 5500L
+        private const val PLAYBACK_CONFIRM_TIMEOUT_MS = 5200L
         private const val MEDIA3_LIBRARY_ACTION = "androidx.media3.session.MediaLibraryService"
         private const val MEDIA3_SESSION_ACTION = "androidx.media3.session.MediaSessionService"
     }
 
-    /**
-     * Discovers all installed apps exposing a MediaBrowserService (targeted via <queries>)
-     * and merges them with preset metadata for Plexamp, AntennaPod, and Absorb.
-     */
     suspend fun discoverMediaApps(): List<DiscoveredMediaApp> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val discovered = linkedMapOf<String, DiscoveredMediaApp>()
@@ -97,7 +102,6 @@ class MediaBrowserRepository(private val context: Context) {
             }
         }
 
-        // Also check if preset packages exist even if their service uses a custom filter
         for (category in MediaCategory.entries) {
             if (!discovered.containsKey(category.presetPackage)) {
                 val installed = isPackageInstalled(category.presetPackage)
@@ -159,10 +163,6 @@ class MediaBrowserRepository(private val context: Context) {
         match?.let { ComponentName(it.packageName, it.serviceClassName) }
     }
 
-    /**
-     * Connects briefly to the target MediaBrowserServiceCompat, loads children of [parentId]
-     * (or root when [parentId] is null), then cleanly disconnects.
-     */
     suspend fun browseChildren(
         packageName: String,
         serviceClassName: String,
@@ -196,17 +196,22 @@ class MediaBrowserRepository(private val context: Context) {
     }
 
     /**
-     * Category-aware media tree traversal tailored for Plexamp (music playlists/radios),
-     * AntennaPod (resume queue / recent episodes / shows), and Absorb / Audiobookshelf
-     * (currently listening audiobooks).
+     * Category-aware smart media discovery:
+     * - MUSIC (Plexamp etc.): crawls across Stations/Radios, Mixes, Playlists, Recent, and Favorites
+     *   in one pass to return directly playable picks — never dumps folders at a driving user!
+     * - AUDIOBOOKS (Absorb etc.): crawls past "In Progress" / "Continue Listening" folders straight
+     *   to playable books.
+     * - PODCASTS (AntennaPod etc.): respects Queue / Recent Episodes / Shows modes.
+     * Always boosts previously selected items from [history] to the very top!
      */
     suspend fun loadSmartOptionsForCategory(
         slot: CategorySlotConfig,
-        podcastMode: PodcastBrowseMode = PodcastBrowseMode.RECENT_EPISODES
+        podcastMode: PodcastBrowseMode = PodcastBrowseMode.RECENT_EPISODES,
+        history: List<MediaHistoryEntity> = emptyList()
     ): Result<SmartBrowseResult> {
         val component = resolveServiceComponent(slot.packageName, slot.serviceClassName)
             ?: return Result.failure(
-                IllegalStateException("${slot.appLabel} is not exposing a browsable media service on this device.")
+                IllegalStateException("${slot.appLabel} isn't exposing a browsable media service on this device.")
             )
 
         val rootHints = Bundle().apply {
@@ -215,10 +220,12 @@ class MediaBrowserRepository(private val context: Context) {
             }
         }
 
+        val relevantHistory = history.filter { it.packageName == slot.packageName }
+
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS + LOAD_TIMEOUT_MS * 2) {
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS + LOAD_TIMEOUT_MS * 3) {
                 connectAndUseBrowser(component, rootHints) { browser ->
-                    // 1. Honor user-pinned folders first
+                    // 1. Honor explicitly pinned folders first (if user configured one in Apps)
                     val pinnedId = when (slot.category) {
                         MediaCategory.PODCASTS -> when (podcastMode) {
                             PodcastBrowseMode.RESUME_QUEUE -> slot.primaryFolderId
@@ -230,15 +237,19 @@ class MediaBrowserRepository(private val context: Context) {
 
                     if (!pinnedId.isNullOrBlank()) {
                         val pinnedResult = loadChildrenSuspend(browser, pinnedId)
-                        if (pinnedResult.isSuccess && pinnedResult.getOrDefault(emptyList()).isNotEmpty()) {
-                            val title = slot.primaryFolderTitle ?: slot.appLabel
+                        val items = pinnedResult.getOrDefault(emptyList())
+                        if (items.isNotEmpty()) {
+                            val ranked = rankWithHistory(items, relevantHistory, slot.category)
                             return@connectAndUseBrowser Result.success(
-                                SmartBrowseResult(title, pinnedResult.getOrThrow())
+                                SmartBrowseResult(
+                                    folderTitle = slot.primaryFolderTitle ?: slot.appLabel,
+                                    items = ranked,
+                                    isSmartSuggestions = true
+                                )
                             )
                         }
                     }
 
-                    // 2. Load root nodes and smartly locate best child folder per category
                     val rootItemsResult = loadChildrenSuspend(browser, browser.root)
                     val rootItems = rootItemsResult.getOrElse { return@connectAndUseBrowser Result.failure(it) }
                     if (rootItems.isEmpty()) {
@@ -247,26 +258,81 @@ class MediaBrowserRepository(private val context: Context) {
                         )
                     }
 
-                    val keywords = when (slot.category) {
-                        MediaCategory.MUSIC -> listOf(
-                            "playlist", "station", "radio", "mix", "recent", "favorite", "library"
+                    // 2. For MUSIC (especially Plexamp), crawl multiple folders to surface smart playable picks
+                    if (slot.category == MediaCategory.MUSIC) {
+                        val crawled = crawlPlayableSuggestions(
+                            browser = browser,
+                            rootItems = rootItems,
+                            priorityKeywords = listOf(
+                                "station", "radio", "mix", "recent", "playlist", "favorite", "favour", "top", "discover"
+                            ),
+                            maxFolders = 5,
+                            maxDepth = 2
                         )
-                        MediaCategory.PODCASTS -> when (podcastMode) {
-                            PodcastBrowseMode.RESUME_QUEUE -> listOf("queue", "continue", "current", "playing", "inbox")
-                            PodcastBrowseMode.RECENT_EPISODES -> listOf("episode", "latest", "recent", "new", "inbox", "download")
-                            PodcastBrowseMode.SHOWS -> listOf("podcast", "subscription", "show", "feed")
+                        val finalItems = if (crawled.isNotEmpty()) {
+                            rankWithHistory(crawled, relevantHistory, MediaCategory.MUSIC)
+                        } else {
+                            // Still prepend remembered favorites if the app returned sparse folders
+                            val fallbackHistory = relevantHistory.filter { it.isPlayable }.map {
+                                BrowseMediaItem(
+                                    mediaId = it.mediaId,
+                                    title = it.title,
+                                    subtitle = "Played before",
+                                    isBrowsable = it.isBrowsable,
+                                    isPlayable = true,
+                                    isRemembered = true,
+                                    suggestionReason = "Your favorite"
+                                )
+                            }
+                            (fallbackHistory + rootItems).distinctBy { it.mediaId }
                         }
-                        MediaCategory.AUDIOBOOKS -> listOf(
-                            "continue", "in progress", "current", "reading", "listening", "recent", "download", "book"
+                        return@connectAndUseBrowser Result.success(
+                            SmartBrowseResult(
+                                folderTitle = "${slot.appLabel} Picks",
+                                items = finalItems,
+                                isSmartSuggestions = true
+                            )
                         )
+                    }
+
+                    // 3. For AUDIOBOOKS (Absorb / Audiobookshelf), crawl past folders straight to playable books
+                    if (slot.category == MediaCategory.AUDIOBOOKS) {
+                        val crawled = crawlPlayableSuggestions(
+                            browser = browser,
+                            rootItems = rootItems,
+                            priorityKeywords = listOf(
+                                "continue", "in progress", "current", "reading", "listening", "recent", "download", "book"
+                            ),
+                            maxFolders = 4,
+                            maxDepth = 2
+                        )
+                        val finalItems = if (crawled.isNotEmpty()) {
+                            rankWithHistory(crawled, relevantHistory, MediaCategory.AUDIOBOOKS)
+                        } else {
+                            rankWithHistory(rootItems, relevantHistory, MediaCategory.AUDIOBOOKS)
+                        }
+                        return@connectAndUseBrowser Result.success(
+                            SmartBrowseResult(
+                                folderTitle = "Your Books",
+                                items = finalItems,
+                                isSmartSuggestions = true
+                            )
+                        )
+                    }
+
+                    // 4. PODCASTS (AntennaPod etc.): smartly match requested mode
+                    val keywords = when (podcastMode) {
+                        PodcastBrowseMode.RESUME_QUEUE -> listOf("queue", "continue", "current", "playing", "inbox", "episode")
+                        PodcastBrowseMode.RECENT_EPISODES -> listOf("episode", "latest", "recent", "new", "inbox", "download", "queue")
+                        PodcastBrowseMode.SHOWS -> listOf("podcast", "subscription", "show", "feed")
                     }
 
                     val bestFolder = rootItems
                         .filter { it.isBrowsable }
                         .maxByOrNull { item ->
                             val hay = "${item.title} ${item.subtitle.orEmpty()}".lowercase()
-                            val index = keywords.indexOfFirst { kw -> hay.contains(kw) }
-                            if (index >= 0) (keywords.size - index) else 0
+                            val idx = keywords.indexOfFirst { kw -> hay.contains(kw) }
+                            if (idx >= 0) (keywords.size - idx) else 0
                         }
 
                     val bestScore = bestFolder?.let { item ->
@@ -275,22 +341,29 @@ class MediaBrowserRepository(private val context: Context) {
                     } ?: 0
 
                     if (bestFolder != null && bestScore > 0) {
-                        val childrenResult = loadChildrenSuspend(browser, bestFolder.mediaId)
-                        val children = childrenResult.getOrDefault(emptyList())
+                        val children = loadChildrenSuspend(browser, bestFolder.mediaId).getOrDefault(emptyList())
                         if (children.isNotEmpty()) {
+                            val ranked = rankWithHistory(children, relevantHistory, MediaCategory.PODCASTS)
                             return@connectAndUseBrowser Result.success(
                                 SmartBrowseResult(
                                     folderTitle = bestFolder.title,
-                                    items = children
+                                    items = ranked,
+                                    isSmartSuggestions = podcastMode != PodcastBrowseMode.SHOWS
                                 )
                             )
                         }
                     }
 
+                    // Fallback: if root already has playable items, rank them; otherwise browse first folder
+                    val playableRoot = rootItems.filter { it.isPlayable }
+                    val items = if (playableRoot.isNotEmpty() && podcastMode != PodcastBrowseMode.SHOWS) {
+                        playableRoot
+                    } else rootItems
+
                     Result.success(
                         SmartBrowseResult(
-                            folderTitle = "${slot.appLabel} Home",
-                            items = rootItems
+                            folderTitle = slot.appLabel,
+                            items = rankWithHistory(items, relevantHistory, MediaCategory.PODCASTS)
                         )
                     )
                 }
@@ -299,8 +372,138 @@ class MediaBrowserRepository(private val context: Context) {
     }
 
     /**
-     * Triggers playback of a specific mediaId via MediaControllerCompat.transportControls —
-     * the exact playback mechanism Android Auto uses.
+     * Traverses top-ranked browsable containers (e.g., Plexamp's Playlists, Stations, Recent, Mixes)
+     * up to [maxDepth] to collect directly playable items with human-readable suggestion tags.
+     */
+    private suspend fun crawlPlayableSuggestions(
+        browser: MediaBrowserCompat,
+        rootItems: List<BrowseMediaItem>,
+        priorityKeywords: List<String>,
+        maxFolders: Int,
+        maxDepth: Int
+    ): List<BrowseMediaItem> {
+        val collected = mutableListOf<BrowseMediaItem>()
+        val seenIds = mutableSetOf<String>()
+        val seenTitles = mutableSetOf<String>()
+
+        fun addPlayable(item: BrowseMediaItem, reason: String?) {
+            val key = item.title.lowercase().trim()
+            if (seenIds.add(item.mediaId) && seenTitles.add(key)) {
+                collected.add(
+                    item.copy(
+                        subtitle = item.subtitle ?: reason,
+                        suggestionReason = reason
+                    )
+                )
+            }
+        }
+
+        // Include directly playable items right at root
+        rootItems.filter { it.isPlayable && !it.isBrowsable }.forEach {
+            addPlayable(it, "Quick pick")
+        }
+
+        val rankedFolders = rootItems
+            .filter { it.isBrowsable }
+            .sortedByDescending { item ->
+                val hay = "${item.title} ${item.subtitle.orEmpty()}".lowercase()
+                val idx = priorityKeywords.indexOfFirst { kw -> hay.contains(kw) }
+                if (idx >= 0) (priorityKeywords.size - idx) * 2 else 0
+            }
+            .take(maxFolders)
+
+        for (folder in rankedFolders) {
+            if (collected.size >= 24) break
+            val children = loadChildrenSuspend(browser, folder.mediaId).getOrDefault(emptyList())
+            val reasonLabel = folder.title.take(24)
+
+            val playableChildren = children.filter { it.isPlayable }
+            playableChildren.take(8).forEach { addPlayable(it, reasonLabel) }
+
+            // If a folder contains mostly sub-folders (like Plexamp "Library" -> "Playlists" / "Stations"), peek one level deeper
+            if (playableChildren.size < 3 && maxDepth > 1) {
+                val subFolders = children
+                    .filter { it.isBrowsable && !it.isPlayable }
+                    .sortedByDescending { sub ->
+                        val hay = sub.title.lowercase()
+                        val idx = priorityKeywords.indexOfFirst { kw -> hay.contains(kw) }
+                        if (idx >= 0) (priorityKeywords.size - idx) else 0
+                    }
+                    .take(3)
+
+                for (sub in subFolders) {
+                    if (collected.size >= 24) break
+                    val grandChildren = loadChildrenSuspend(browser, sub.mediaId).getOrDefault(emptyList())
+                    grandChildren.filter { it.isPlayable }.take(6).forEach {
+                        addPlayable(it, sub.title.take(24))
+                    }
+                }
+            }
+        }
+
+        return collected
+    }
+
+    private fun rankWithHistory(
+        items: List<BrowseMediaItem>,
+        history: List<MediaHistoryEntity>,
+        category: MediaCategory
+    ): List<BrowseMediaItem> {
+        val historyById = history.associateBy { it.mediaId }
+        val historyByTitle = history.associateBy { it.title.lowercase().trim() }
+        val now = System.currentTimeMillis()
+
+        val scored = items.map { item ->
+            val h = historyById[item.mediaId] ?: historyByTitle[item.title.lowercase().trim()]
+            var score = 0.0
+            var remembered = false
+            var reason = item.suggestionReason
+
+            if (h != null) {
+                remembered = true
+                val ageDays = ((now - h.lastPlayedMs).coerceAtLeast(0L)) / (1000.0 * 60.0 * 60.0 * 24.0)
+                val recencyBoost = (14.0 - ageDays.coerceAtMost(14.0))
+                score += 50.0 + (h.playCount * 8.0) + recencyBoost
+                reason = if (h.playCount >= 2) "Frequent pick" else "Played recently"
+            }
+
+            if (category == MediaCategory.MUSIC) {
+                val hay = "${item.title} ${item.subtitle.orEmpty()} ${item.suggestionReason.orEmpty()}".lowercase()
+                if (hay.contains("station") || hay.contains("radio")) score += 18.0
+                if (hay.contains("mix")) score += 16.0
+                if (hay.contains("recent")) score += 12.0
+                if (hay.contains("playlist")) score += 10.0
+            }
+
+            item.copy(isRemembered = remembered, suggestionReason = reason) to score
+        }
+
+        val sorted = scored.sortedByDescending { it.second }.map { it.first }
+
+        // If user has remembered playable favorites that didn't show up in this browse page, weave up to 2 on top
+        val existingIds = sorted.map { it.mediaId }.toSet()
+        val pinnedFromHistory = history
+            .filter { it.isPlayable && !existingIds.contains(it.mediaId) }
+            .take(if (category == MediaCategory.MUSIC) 2 else 1)
+            .map {
+                BrowseMediaItem(
+                    mediaId = it.mediaId,
+                    title = it.title,
+                    subtitle = if (it.playCount >= 2) "Frequent pick" else "Played recently",
+                    isBrowsable = it.isBrowsable,
+                    isPlayable = true,
+                    isRemembered = true,
+                    suggestionReason = if (it.playCount >= 2) "Frequent pick" else "Played recently"
+                )
+            }
+
+        return (pinnedFromHistory + sorted).distinctBy { it.mediaId }
+    }
+
+    /**
+     * Triggers playback via MediaControllerCompat.transportControls AND holds the service
+     * connection alive until the target app reports STATE_PLAYING / STATE_BUFFERING (or
+     * STATE_ERROR), fixing cold-start teardown drops on AntennaPod and similar players.
      */
     suspend fun playMediaItem(
         packageName: String,
@@ -311,23 +514,16 @@ class MediaBrowserRepository(private val context: Context) {
             ?: return Result.failure(IllegalStateException("Media service not found for $packageName"))
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS + PLAYBACK_CONFIRM_TIMEOUT_MS + 1000L) {
                 connectAndUseBrowser(component, Bundle()) { browser ->
-                    try {
-                        val controller = MediaControllerCompat(context, browser.sessionToken)
+                    sendAndConfirmPlayback(browser) { controller ->
                         controller.transportControls.playFromMediaId(mediaId, null)
-                        Result.success(Unit)
-                    } catch (e: Exception) {
-                        Result.failure(e)
                     }
                 }
-            } ?: Result.failure(IllegalStateException("Timed out starting playback"))
+            } ?: Result.failure(IllegalStateException("Timed out waiting for playback to start"))
         }
     }
 
-    /**
-     * Sends a simple resume/play command to the target app's active MediaSession.
-     */
     suspend fun resumePlayback(
         packageName: String,
         serviceClassName: String
@@ -336,17 +532,105 @@ class MediaBrowserRepository(private val context: Context) {
             ?: return Result.failure(IllegalStateException("Media service not found for $packageName"))
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS + PLAYBACK_CONFIRM_TIMEOUT_MS + 1000L) {
                 connectAndUseBrowser(component, Bundle()) { browser ->
-                    try {
-                        val controller = MediaControllerCompat(context, browser.sessionToken)
+                    sendAndConfirmPlayback(browser) { controller ->
                         controller.transportControls.play()
-                        Result.success(Unit)
-                    } catch (e: Exception) {
-                        Result.failure(e)
                     }
                 }
             } ?: Result.failure(IllegalStateException("Timed out resuming playback"))
+        }
+    }
+
+    private suspend fun sendAndConfirmPlayback(
+        browser: MediaBrowserCompat,
+        command: (MediaControllerCompat) -> Unit
+    ): Result<Unit> {
+        return try {
+            val controller = MediaControllerCompat(context, browser.sessionToken)
+
+            val confirmed = withTimeoutOrNull(PLAYBACK_CONFIRM_TIMEOUT_MS) {
+                suspendCancellableCoroutine { cont ->
+                    var callbackRef: MediaControllerCompat.Callback? = null
+                    var nudgeJob: kotlinx.coroutines.Job? = null
+
+                    val cleanup = {
+                        nudgeJob?.cancel()
+                        callbackRef?.let { runCatching { controller.unregisterCallback(it) } }
+                        Unit
+                    }
+
+                    val cb = object : MediaControllerCompat.Callback() {
+                        override fun onPlaybackStateChanged(state: PlaybackStateCompat?) {
+                            val s = state?.state ?: return
+                            when (s) {
+                                PlaybackStateCompat.STATE_PLAYING,
+                                PlaybackStateCompat.STATE_BUFFERING -> {
+                                    cleanup()
+                                    if (cont.isActive) cont.resume(Result.success(Unit))
+                                }
+                                PlaybackStateCompat.STATE_ERROR -> {
+                                    cleanup()
+                                    val msg = state.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                                        ?: "Player reported an error starting this item."
+                                    if (cont.isActive) cont.resume(Result.failure(IllegalStateException(msg)))
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                    callbackRef = cb
+                    controller.registerCallback(cb)
+
+                    cont.invokeOnCancellation {
+                        cleanup()
+                    }
+
+                    // Fire primary command
+                    command(controller)
+
+                    // Some apps (including AntennaPod when cold-started) load the media item
+                    // into the player/queue and wait for an explicit play() nudge before starting.
+                    if (cont.isActive) {
+                        val nudgeScope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main)
+                        nudgeJob = nudgeScope.launch {
+                            delay(1500L)
+                            val cur = controller.playbackState?.state
+                            if (cont.isActive &&
+                                cur != PlaybackStateCompat.STATE_PLAYING &&
+                                cur != PlaybackStateCompat.STATE_BUFFERING &&
+                                cur != PlaybackStateCompat.STATE_ERROR
+                            ) {
+                                runCatching { controller.transportControls.play() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (confirmed != null) {
+                // Keep service bound a tiny moment longer so startForeground() settles cleanly
+                delay(250L)
+                confirmed
+            } else {
+                // Command was dispatched; if the player didn't report an error, check current state
+                val finalState = controller.playbackState?.state
+                if (finalState == PlaybackStateCompat.STATE_ERROR) {
+                    val errMsg = controller.playbackState?.errorMessage?.toString()
+                        ?: "App could not start playback."
+                    Result.failure(IllegalStateException(errMsg))
+                } else if (finalState == PlaybackStateCompat.STATE_PLAYING ||
+                    finalState == PlaybackStateCompat.STATE_BUFFERING
+                ) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        IllegalStateException("App didn't confirm playback. Make sure it's downloaded or try opening the app once.")
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

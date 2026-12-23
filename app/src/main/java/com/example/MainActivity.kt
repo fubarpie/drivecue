@@ -290,6 +290,7 @@ private fun DriveCueRoot(
                             onRefreshDevices = viewModel::refreshPairedDevices,
                             onToggleAutoTrigger = viewModel::setAutoTriggerEnabled,
                             onToggleCarDevice = viewModel::toggleCarDevice,
+                            onRenameCarDevice = viewModel::renameCarDevice,
                             onSetConnectDelay = viewModel::setConnectDelay,
                             onSetCooldownMinutes = viewModel::setCooldownMinutes,
                             onSetTtsEngine = viewModel::setTtsEngine,

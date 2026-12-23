@@ -28,11 +28,13 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -41,10 +43,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +80,7 @@ fun SetupSettingsScreen(
     onRefreshDevices: () -> Unit,
     onToggleAutoTrigger: (Boolean) -> Unit,
     onToggleCarDevice: (PairedBluetoothDevice) -> Unit,
+    onRenameCarDevice: (PairedBluetoothDevice, String) -> Unit,
     onSetConnectDelay: (Int) -> Unit,
     onSetCooldownMinutes: (Int) -> Unit,
     onSetTtsEngine: (String) -> Unit,
@@ -91,6 +96,9 @@ fun SetupSettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+
+    var renameTarget by remember { mutableStateOf<PairedBluetoothDevice?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
 
     var micGranted by remember {
         mutableStateOf(
@@ -279,11 +287,32 @@ fun SetupSettingsScreen(
                                         }
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(device.name, style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            text = device.address,
+                                            text = device.effectiveName,
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = if (!device.alias.isNullOrBlank()) {
+                                                "System: ${device.name}"
+                                            } else {
+                                                device.address
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            renameTarget = device
+                                            renameDraft = device.alias ?: device.name
+                                        },
+                                        modifier = Modifier.testTag("rename_bt_${device.address}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Rename ${device.effectiveName} for TTS",
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                     Checkbox(
@@ -426,8 +455,8 @@ fun SetupSettingsScreen(
                             Slider(
                                 value = settings.maxSpokenItems.toFloat(),
                                 onValueChange = { onSetMaxItems(it.roundToInt()) },
-                                valueRange = 3f..8f,
-                                steps = 4
+                                valueRange = 2f..6f,
+                                steps = 3
                             )
                         }
 
@@ -542,6 +571,64 @@ fun SetupSettingsScreen(
 
             item { Spacer(Modifier.height(16.dp)) }
         }
+    }
+
+    renameTarget?.let { target ->
+        val previewName = renameDraft.trim().ifBlank { target.name }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename for Voice Prompts") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "DriveCue will say \"Connected to $previewName\" when this Bluetooth device connects.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it.take(40) },
+                        label = { Text("Car nickname") },
+                        placeholder = { Text(target.name) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("rename_bt_input")
+                    )
+                    if (!target.alias.isNullOrBlank()) {
+                        Text(
+                            text = "System Bluetooth name: ${target.name}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRenameCarDevice(target, renameDraft)
+                        renameTarget = null
+                    },
+                    modifier = Modifier.testTag("rename_bt_save")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (!target.alias.isNullOrBlank()) {
+                            onRenameCarDevice(target, "")
+                        }
+                        renameTarget = null
+                    },
+                    modifier = Modifier.testTag("rename_bt_cancel_or_reset")
+                ) {
+                    Text(if (!target.alias.isNullOrBlank()) "Reset" else "Cancel")
+                }
+            }
+        )
     }
 }
 

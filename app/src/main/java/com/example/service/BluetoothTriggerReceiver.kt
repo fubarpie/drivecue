@@ -50,9 +50,8 @@ class BluetoothTriggerReceiver : BroadcastReceiver() {
 
                 app.preferencesRepository.recordTriggerTimestamp(now)
 
-                val deviceName = settings.selectedCarNames[device.address]
-                    ?: runCatching { device.name }.getOrNull()
-                    ?: "Car Bluetooth"
+                val rawName = runCatching { device.name }.getOrNull() ?: "Car Bluetooth"
+                val deviceName = settings.displayNameFor(device.address, rawName)
 
                 // Always post a crisp interactive notification so the user can jump in
                 // even under Android 14+ background activity launch restrictions.

@@ -16,7 +16,7 @@ enum class MediaCategory(
         spokenLabel = "music",
         presetPackage = "tv.plex.labs.plexamp",
         presetAppName = "Plexamp",
-        presetHints = "Playlists, stations, radios, and recent mixes"
+        presetHints = "Smart picks from playlists, radios, mixes, and history"
     ),
     PODCASTS(
         displayName = "Podcasts",
@@ -56,7 +56,9 @@ data class BrowseMediaItem(
     val subtitle: String? = null,
     val isBrowsable: Boolean,
     val isPlayable: Boolean,
-    val parentId: String? = null
+    val parentId: String? = null,
+    val isRemembered: Boolean = false,
+    val suggestionReason: String? = null
 )
 
 /**
@@ -80,8 +82,12 @@ data class PairedBluetoothDevice(
     val name: String,
     val address: String,
     val isLikelyCarAudio: Boolean,
-    val isSelectedTrigger: Boolean
-)
+    val isSelectedTrigger: Boolean,
+    val alias: String? = null
+) {
+    val effectiveName: String
+        get() = alias?.trim()?.takeIf { it.isNotEmpty() } ?: name
+}
 
 /**
  * An installed system Text-to-Speech engine from TextToSpeech.getEngines().
@@ -98,6 +104,7 @@ data class DriveCueSettings(
     val autoTriggerEnabled: Boolean = true,
     val selectedCarAddresses: Set<String> = emptySet(),
     val selectedCarNames: Map<String, String> = emptyMap(),
+    val carDeviceAliases: Map<String, String> = emptyMap(),
     val connectDelaySeconds: Int = 3,
     val cooldownMinutes: Int = 5,
     val autoOpenScreenOnTrigger: Boolean = true,
@@ -105,7 +112,7 @@ data class DriveCueSettings(
     val ttsSpeechRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
     val duckAudioDuringSpeech: Boolean = true,
-    val maxSpokenItems: Int = 5,
+    val maxSpokenItems: Int = 4,
     val listenTimeoutSeconds: Int = 8,
     val forceDarkCockpit: Boolean = true,
     val preferOfflineSpeech: Boolean = true,
@@ -130,6 +137,19 @@ data class DriveCueSettings(
         MediaCategory.MUSIC -> musicSlot
         MediaCategory.PODCASTS -> podcastSlot
         MediaCategory.AUDIOBOOKS -> audiobookSlot
+    }
+
+    fun displayNameFor(address: String, fallback: String): String {
+        val alias = carDeviceAliases[address]?.trim()
+        if (!alias.isNullOrEmpty()) return alias
+        val savedName = selectedCarNames[address]?.trim()
+        if (!savedName.isNullOrEmpty()) return savedName
+        return fallback
+    }
+
+    fun primaryCarDisplayName(): String? {
+        val firstAddr = selectedCarAddresses.firstOrNull() ?: return null
+        return displayNameFor(firstAddr, selectedCarNames[firstAddr] ?: "your car")
     }
 }
 

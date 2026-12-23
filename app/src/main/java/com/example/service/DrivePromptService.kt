@@ -69,7 +69,7 @@ class DrivePromptService : Service() {
                             delay(settings.connectDelaySeconds * 1000L)
                         }
                         val greeting =
-                            "Connected to $deviceName. What would you like to listen to? Music, podcasts, or an audiobook?"
+                            "Connected to $deviceName. What are you in the mood for — music, podcasts, or a book?"
                         app.voiceTtsManager.speak(greeting, settings)
                     } finally {
                         stopForeground(STOP_FOREGROUND_REMOVE)

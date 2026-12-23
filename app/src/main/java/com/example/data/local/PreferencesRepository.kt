@@ -25,6 +25,7 @@ class PreferencesRepository(private val context: Context) {
         val AUTO_TRIGGER = booleanPreferencesKey("auto_trigger_enabled")
         val CAR_ADDRESSES = stringSetPreferencesKey("car_addresses")
         val CAR_NAME_ENTRIES = stringSetPreferencesKey("car_name_entries")
+        val CAR_ALIAS_ENTRIES = stringSetPreferencesKey("car_alias_entries")
         val CONNECT_DELAY = intPreferencesKey("connect_delay_sec")
         val COOLDOWN_MIN = intPreferencesKey("cooldown_min")
         val AUTO_OPEN_SCREEN = booleanPreferencesKey("auto_open_screen")
@@ -53,20 +54,21 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun getSettings(): DriveCueSettings = settingsFlow.first()
 
-    private fun mapPreferences(prefs: Preferences): DriveCueSettings {
-        val rawNames = prefs[Keys.CAR_NAME_ENTRIES] ?: emptySet()
-        val nameMap = buildMap {
-            rawNames.forEach { entry ->
-                val idx = entry.indexOf('|')
-                if (idx > 0) {
-                    put(entry.substring(0, idx), entry.substring(idx + 1))
-                }
+    private fun parseMap(raw: Set<String>?): Map<String, String> = buildMap {
+        raw?.forEach { entry ->
+            val idx = entry.indexOf('|')
+            if (idx > 0) {
+                put(entry.substring(0, idx), entry.substring(idx + 1))
             }
         }
+    }
+
+    private fun mapPreferences(prefs: Preferences): DriveCueSettings {
         return DriveCueSettings(
             autoTriggerEnabled = prefs[Keys.AUTO_TRIGGER] ?: true,
             selectedCarAddresses = prefs[Keys.CAR_ADDRESSES] ?: emptySet(),
-            selectedCarNames = nameMap,
+            selectedCarNames = parseMap(prefs[Keys.CAR_NAME_ENTRIES]),
+            carDeviceAliases = parseMap(prefs[Keys.CAR_ALIAS_ENTRIES]),
             connectDelaySeconds = (prefs[Keys.CONNECT_DELAY] ?: 3).coerceIn(0, 10),
             cooldownMinutes = (prefs[Keys.COOLDOWN_MIN] ?: 5).coerceIn(1, 60),
             autoOpenScreenOnTrigger = prefs[Keys.AUTO_OPEN_SCREEN] ?: true,
@@ -74,7 +76,7 @@ class PreferencesRepository(private val context: Context) {
             ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.75f, 1.5f),
             ttsPitch = (prefs[Keys.TTS_PITCH] ?: 1.0f).coerceIn(0.75f, 1.4f),
             duckAudioDuringSpeech = prefs[Keys.DUCK_AUDIO] ?: true,
-            maxSpokenItems = (prefs[Keys.MAX_ITEMS] ?: 5).coerceIn(3, 8),
+            maxSpokenItems = (prefs[Keys.MAX_ITEMS] ?: 4).coerceIn(2, 6),
             listenTimeoutSeconds = (prefs[Keys.LISTEN_TIMEOUT] ?: 8).coerceIn(5, 15),
             forceDarkCockpit = prefs[Keys.FORCE_DARK] ?: true,
             preferOfflineSpeech = prefs[Keys.PREFER_OFFLINE] ?: true,
@@ -116,6 +118,19 @@ class PreferencesRepository(private val context: Context) {
             }
             prefs[Keys.CAR_ADDRESSES] = current
             prefs[Keys.CAR_NAME_ENTRIES] = names
+        }
+    }
+
+    suspend fun setCarDeviceAlias(address: String, alias: String) {
+        context.driveCueDataStore.edit { prefs ->
+            val cleaned = alias.replace("|", " ").trim()
+            val aliases = (prefs[Keys.CAR_ALIAS_ENTRIES] ?: emptySet())
+                .filterNot { it.startsWith("$address|") }
+                .toMutableSet()
+            if (cleaned.isNotEmpty()) {
+                aliases.add("$address|$cleaned")
+            }
+            prefs[Keys.CAR_ALIAS_ENTRIES] = aliases
         }
     }
 

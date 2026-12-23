@@ -38,7 +38,8 @@ class DriveCueApp : Application() {
             preferencesRepository = preferencesRepository,
             mediaBrowserRepository = mediaBrowserRepository,
             voiceTtsManager = voiceTtsManager,
-            driveLogDao = database.driveLogDao()
+            driveLogDao = database.driveLogDao(),
+            mediaHistoryDao = database.mediaHistoryDao()
         )
     }
 

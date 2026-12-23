@@ -86,7 +86,7 @@ fun CockpitHomeScreen(
         discoveredApps.associateBy { it.packageName }
     }
     val selectedCarCount = settings.selectedCarAddresses.size
-    val primaryCarName = settings.selectedCarNames.values.firstOrNull()
+    val primaryCarName = settings.primaryCarDisplayName()
 
     Box(
         modifier = modifier

@@ -76,7 +76,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAll()
         viewModelScope.launch {
             settings.collect { s ->
-                _pairedDevices.value = btRepo.getPairedDevices(s.selectedCarAddresses)
+                _pairedDevices.value = btRepo.getPairedDevices(s.selectedCarAddresses, s.carDeviceAliases)
             }
         }
     }
@@ -98,7 +98,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshPairedDevices() {
         val granted = btRepo.hasBluetoothPermission()
         _hasBluetoothPermission.value = granted
-        _pairedDevices.value = btRepo.getPairedDevices(settings.value.selectedCarAddresses)
+        _pairedDevices.value = btRepo.getPairedDevices(
+            settings.value.selectedCarAddresses,
+            settings.value.carDeviceAliases
+        )
     }
 
     fun refreshTtsEngines() {
@@ -118,6 +121,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleCarDevice(device: PairedBluetoothDevice) = viewModelScope.launch {
         prefsRepo.toggleCarDevice(device.address, device.name)
+    }
+
+    fun renameCarDevice(device: PairedBluetoothDevice, alias: String) = viewModelScope.launch {
+        prefsRepo.setCarDeviceAlias(device.address, alias)
+        val label = alias.trim().ifEmpty { device.name }
+        _statusBannerMessage.value = "TTS will now announce \"$label\""
     }
 
     fun setConnectDelay(seconds: Int) = viewModelScope.launch {

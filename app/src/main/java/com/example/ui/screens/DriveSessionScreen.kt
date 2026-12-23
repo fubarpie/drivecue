@@ -248,7 +248,8 @@ fun DriveSessionScreen(
                                 number = index + 1,
                                 title = item.title,
                                 subtitle = item.subtitle,
-                                isBrowsable = item.isBrowsable && !item.isPlayable,
+                                isBrowsable = item.isBrowsable && (!item.isPlayable || state.selectedCategory == MediaCategory.PODCASTS),
+                                isRemembered = item.isRemembered,
                                 accent = state.selectedCategory.accentColor(),
                                 onClick = { onSelectItem(item) },
                                 modifier = Modifier.testTag("option_row_${index + 1}")
@@ -310,7 +311,8 @@ fun DriveSessionScreen(
                             number = index + 1,
                             title = item.title,
                             subtitle = item.subtitle,
-                            isBrowsable = item.isBrowsable && !item.isPlayable,
+                            isBrowsable = item.isBrowsable && (!item.isPlayable || state.selectedCategory == MediaCategory.PODCASTS),
+                            isRemembered = item.isRemembered,
                             accent = state.selectedCategory?.accentColor()
                                 ?: MaterialTheme.colorScheme.primary,
                             onClick = { onSelectItem(item) },
@@ -633,6 +635,7 @@ private fun LargeChoiceRow(
     title: String,
     subtitle: String?,
     isBrowsable: Boolean,
+    isRemembered: Boolean = false,
     accent: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -640,7 +643,11 @@ private fun LargeChoiceRow(
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp))
+            .border(
+                1.dp,
+                if (isRemembered) accent.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline,
+                RoundedCornerShape(18.dp)
+            )
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
@@ -674,11 +681,16 @@ private fun LargeChoiceRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!subtitle.isNullOrBlank()) {
+                val subText = when {
+                    isRemembered && !subtitle.isNullOrBlank() -> "★ $subtitle"
+                    isRemembered -> "★ Frequent pick"
+                    else -> subtitle
+                }
+                if (!subText.isNullOrBlank()) {
                     Text(
-                        text = subtitle,
+                        text = subText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (isRemembered) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

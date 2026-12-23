@@ -3,6 +3,8 @@ package com.example.voice
 import android.content.Context
 import com.example.data.local.DriveLogDao
 import com.example.data.local.DriveLogEntity
+import com.example.data.local.MediaHistoryDao
+import com.example.data.local.MediaHistoryEntity
 import com.example.data.local.PreferencesRepository
 import com.example.data.model.BrowseMediaItem
 import com.example.data.model.DialoguePhase
@@ -23,20 +25,20 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
- * Stateful multi-turn voice dialogue controller orchestrating:
- * 1) Greeting via selected system TTS engine
- * 2) Category selection (Music / Podcasts / Audiobooks)
- * 3) Live MediaBrowser traversal (Plexamp / AntennaPod / Absorb / any Android Auto media app)
- *    OR explicit Dialogue Test Mode when rehearsing prompts without installed media apps
- * 4) Reading options aloud & listening for ordinal / title voice selection
- * 5) Sending playFromMediaId via MediaControllerCompat & logging session locally in Room
+ * Stateful multi-turn voice dialogue controller with:
+ * - Natural, concise driver-friendly TTS phrasing
+ * - Custom Bluetooth device alias announcements
+ * - Conversational NLU (filler stripping, intent scoring, direct remembered shortcuts)
+ * - Smart Plexamp/Absorb playable suggestions ranked with local Room history
+ * - Reliable AntennaPod show->episode drill-down & playback confirmation
  */
 class DriveSessionController(
     private val context: Context,
     private val preferencesRepository: PreferencesRepository,
     private val mediaBrowserRepository: MediaBrowserRepository,
     private val voiceTtsManager: VoiceTtsManager,
-    private val driveLogDao: DriveLogDao
+    private val driveLogDao: DriveLogDao,
+    private val mediaHistoryDao: MediaHistoryDao
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeJob: Job? = null
@@ -47,25 +49,24 @@ class DriveSessionController(
     private var allLoadedItems: List<BrowseMediaItem> = emptyList()
     private var cachedSettings: DriveCueSettings = DriveCueSettings()
 
-    // Explicit rehearsal items shown ONLY when user enables Dialogue Test Mode
     private fun testDialogueItems(category: MediaCategory, mode: PodcastBrowseMode): List<BrowseMediaItem> {
         return when (category) {
             MediaCategory.MUSIC -> listOf(
-                BrowseMediaItem("test_m1", "Drive Mix", "Plexamp Station", false, true),
-                BrowseMediaItem("test_m2", "Library Radio", "Plexamp Radio", false, true),
-                BrowseMediaItem("test_m3", "Evening Synthwave", "Playlist · 42 tracks", false, true),
-                BrowseMediaItem("test_m4", "Morning Acoustic", "Playlist · 28 tracks", false, true),
-                BrowseMediaItem("test_m5", "Recently Added", "Playlist · 30 tracks", false, true)
+                BrowseMediaItem("test_m1", "Drive Mix", "Frequent pick", false, true, isRemembered = true, suggestionReason = "Frequent pick"),
+                BrowseMediaItem("test_m2", "Library Radio", "Plexamp Station", false, true, suggestionReason = "Station"),
+                BrowseMediaItem("test_m3", "Evening Synthwave", "Playlist · 42 tracks", false, true, suggestionReason = "Playlist"),
+                BrowseMediaItem("test_m4", "Morning Acoustic", "Playlist · 28 tracks", false, true, suggestionReason = "Playlist"),
+                BrowseMediaItem("test_m5", "Recently Added", "Playlist · 30 tracks", false, true, suggestionReason = "Recent")
             )
             MediaCategory.PODCASTS -> when (mode) {
                 PodcastBrowseMode.RESUME_QUEUE -> listOf(
-                    BrowseMediaItem("test_p1", "Resume Queue", "24 min remaining", false, true),
-                    BrowseMediaItem("test_p2", "Latest Tech Briefing", "18 min left", false, true)
+                    BrowseMediaItem("test_p1", "Tech Briefing", "24 min left", false, true),
+                    BrowseMediaItem("test_p2", "Morning News Digest", "18 min left", false, true)
                 )
                 PodcastBrowseMode.RECENT_EPISODES -> listOf(
-                    BrowseMediaItem("test_pe1", "Episode 142: Quiet EVs", "Recent episode · 38m", false, true),
-                    BrowseMediaItem("test_pe2", "Weekend History Special", "Recent episode · 52m", false, true),
-                    BrowseMediaItem("test_pe3", "Morning News Digest", "Recent episode · 19m", false, true)
+                    BrowseMediaItem("test_pe1", "Episode 142: Quiet EVs", "38m", false, true),
+                    BrowseMediaItem("test_pe2", "Weekend History Special", "52m", false, true),
+                    BrowseMediaItem("test_pe3", "Morning News Digest", "19m", false, true)
                 )
                 PodcastBrowseMode.SHOWS -> listOf(
                     BrowseMediaItem("test_ps1", "Morning News Digest", "3 new episodes", true, false),
@@ -74,9 +75,9 @@ class DriveSessionController(
                 )
             }
             MediaCategory.AUDIOBOOKS -> listOf(
-                BrowseMediaItem("test_b1", "Project Hail Mary", "6h 14m remaining", false, true),
-                BrowseMediaItem("test_b2", "The Pragmatic Programmer", "3h 40m remaining", false, true),
-                BrowseMediaItem("test_b3", "Dune", "11h 05m remaining", false, true)
+                BrowseMediaItem("test_b1", "Project Hail Mary", "6h 14m left", false, true, isRemembered = true, suggestionReason = "Played recently"),
+                BrowseMediaItem("test_b2", "The Pragmatic Programmer", "3h 40m left", false, true),
+                BrowseMediaItem("test_b3", "Dune", "11h 05m left", false, true)
             )
         }
     }
@@ -90,7 +91,8 @@ class DriveSessionController(
         cancelSession()
         activeJob = scope.launch {
             cachedSettings = preferencesRepository.getSettings()
-            val label = triggerDeviceName ?: cachedSettings.selectedCarNames.values.firstOrNull()
+            val label = triggerDeviceName?.takeIf { it.isNotBlank() }
+                ?: cachedSettings.primaryCarDisplayName()
             _state.value = DriveSessionState(
                 isActive = true,
                 isTestDialogueMode = useTestDialogueMode,
@@ -113,7 +115,7 @@ class DriveSessionController(
 
     private suspend fun askCategory(autoListenMic: Boolean) {
         val devicePrefix = _state.value.triggerDeviceName?.let { "Connected to $it. " } ?: ""
-        val prompt = "${devicePrefix}What would you like to listen to? Music, podcasts, or an audiobook?"
+        val prompt = "${devicePrefix}What are you in the mood for — music, podcasts, or a book?"
         _state.update {
             it.copy(
                 phase = DialoguePhase.SPEAKING,
@@ -164,22 +166,34 @@ class DriveSessionController(
     }
 
     private suspend fun listenForCategory() {
-        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening for category...") }
+        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening...") }
+        val remembered = mediaHistoryDao.getAllRecent()
+
         when (val result = voiceTtsManager.listenOnce(cachedSettings) { partial ->
             _state.update { it.copy(lastHeardText = partial) }
         }) {
             is ListenResult.Heard -> {
                 _state.update { it.copy(lastHeardText = result.candidates.firstOrNull().orEmpty()) }
-                when (val cmd = VoiceCommandParser.parseCategory(result.candidates)) {
-                    is ParsedCommand.PickCategory -> handleCategoryChosen(cmd.category, autoListenMic = true)
-                    is ParsedCommand.ResumeCurrent -> handleQuickResume()
+                when (val cmd = VoiceCommandParser.parseCategory(result.candidates, remembered)) {
+                    is ParsedCommand.PlayRemembered -> playRememberedEntry(cmd.entry)
+                    is ParsedCommand.PickCategory -> {
+                        if (cmd.directResume && cmd.category != MediaCategory.PODCASTS) {
+                            _state.update { it.copy(selectedCategory = cmd.category) }
+                            handleQuickResume(cmd.category)
+                        } else if (cmd.category == MediaCategory.PODCASTS && cmd.podcastModeHint != null) {
+                            browseAndReadCategory(MediaCategory.PODCASTS, cmd.podcastModeHint, autoListenMic = true)
+                        } else {
+                            handleCategoryChosen(cmd.category, autoListenMic = true)
+                        }
+                    }
+                    is ParsedCommand.ResumeCurrent -> handleQuickResume(_state.value.selectedCategory ?: MediaCategory.PODCASTS)
                     is ParsedCommand.Repeat -> {
                         voiceTtsManager.speak(_state.value.promptText, cachedSettings)
                         _state.update { it.copy(phase = DialoguePhase.AWAITING_CATEGORY) }
                     }
                     is ParsedCommand.Cancel -> finishCancelled()
                     else -> {
-                        val retry = "Please say music, podcasts, or audiobooks — or tap an option below."
+                        val retry = "Sorry, I didn't catch that. Say music, podcasts, or a book."
                         _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = retry) }
                         voiceTtsManager.speak(retry, cachedSettings)
                         _state.update { it.copy(phase = DialoguePhase.AWAITING_CATEGORY) }
@@ -197,6 +211,25 @@ class DriveSessionController(
         }
     }
 
+    private suspend fun playRememberedEntry(entry: MediaHistoryEntity) {
+        val cat = MediaCategory.entries.firstOrNull { it.displayName == entry.categoryName } ?: MediaCategory.MUSIC
+        _state.update {
+            it.copy(
+                selectedCategory = cat,
+                activeAppName = entry.appLabel
+            )
+        }
+        val item = BrowseMediaItem(
+            mediaId = entry.mediaId,
+            title = entry.title,
+            subtitle = entry.subtitle,
+            isBrowsable = entry.isBrowsable,
+            isPlayable = entry.isPlayable,
+            isRemembered = true
+        )
+        selectItemInternal(item)
+    }
+
     fun selectCategory(category: MediaCategory) {
         activeJob?.cancel()
         activeJob = scope.launch {
@@ -208,7 +241,7 @@ class DriveSessionController(
     private suspend fun handleCategoryChosen(category: MediaCategory, autoListenMic: Boolean) {
         val slot = cachedSettings.slotFor(category)
         if (category == MediaCategory.PODCASTS) {
-            val prompt = "For ${slot.appLabel}, would you like to resume your queue, hear recent episodes, or pick a show?"
+            val prompt = "Want to pick up your queue, hear recent episodes, or choose a show?"
             _state.update {
                 it.copy(
                     selectedCategory = category,
@@ -229,7 +262,7 @@ class DriveSessionController(
     }
 
     private suspend fun listenForPodcastMode() {
-        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening: resume, recent, or shows") }
+        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Queue, recent, or a show?") }
         when (val result = voiceTtsManager.listenOnce(cachedSettings) { partial ->
             _state.update { it.copy(lastHeardText = partial) }
         }) {
@@ -241,6 +274,7 @@ class DriveSessionController(
                         cmd.mode,
                         autoListenMic = true
                     )
+                    is ParsedCommand.PickCategory -> handleCategoryChosen(cmd.category, autoListenMic = true)
                     is ParsedCommand.GoBack -> askCategory(autoListenMic = true)
                     is ParsedCommand.Cancel -> finishCancelled()
                     is ParsedCommand.Repeat -> {
@@ -250,7 +284,7 @@ class DriveSessionController(
                     else -> _state.update {
                         it.copy(
                             phase = DialoguePhase.AWAITING_PODCAST_MODE,
-                            statusDetail = "Tap Resume Queue, Recent Episodes, or Shows."
+                            statusDetail = "Say queue, recent, or shows."
                         )
                     }
                 }
@@ -285,7 +319,7 @@ class DriveSessionController(
                 selectedCategory = category,
                 activeAppName = slot.appLabel,
                 phase = DialoguePhase.BROWSING_APP,
-                statusDetail = if (it.isTestDialogueMode) "Loading test prompts..." else "Browsing ${slot.appLabel}...",
+                statusDetail = if (it.isTestDialogueMode) "Picking options..." else "Checking ${slot.appLabel}...",
                 errorMessage = null
             )
         }
@@ -293,22 +327,23 @@ class DriveSessionController(
         if (_state.value.isTestDialogueMode) {
             allLoadedItems = testDialogueItems(category, podcastMode)
             val folderLabel = when (category) {
-                MediaCategory.MUSIC -> "Plexamp Playlists & Radios"
+                MediaCategory.MUSIC -> "Smart Picks"
                 MediaCategory.PODCASTS -> when (podcastMode) {
-                    PodcastBrowseMode.RESUME_QUEUE -> "Resume Queue"
+                    PodcastBrowseMode.RESUME_QUEUE -> "Your Queue"
                     PodcastBrowseMode.RECENT_EPISODES -> "Recent Episodes"
                     PodcastBrowseMode.SHOWS -> "Your Shows"
                 }
-                MediaCategory.AUDIOBOOKS -> "Currently Listening"
+                MediaCategory.AUDIOBOOKS -> "Your Books"
             }
-            readPage(folderLabel, pageIndex = 0, autoListenMic = autoListenMic)
+            readPage(folderLabel, pageIndex = 0, autoListenMic = autoListenMic, isSmartPicks = true)
             return
         }
 
-        val browseResult = mediaBrowserRepository.loadSmartOptionsForCategory(slot, podcastMode)
+        val history = mediaHistoryDao.getTopForCategory(category.displayName)
+        val browseResult = mediaBrowserRepository.loadSmartOptionsForCategory(slot, podcastMode, history)
         browseResult.onSuccess { smart ->
             if (smart.items.isEmpty()) {
-                val msg = "${slot.appLabel} returned no browsable items. You can pin a folder in the Apps tab or resume directly."
+                val msg = "${slot.appLabel} didn't return anything to play yet. Try opening it once or pinning a folder in Apps."
                 _state.update {
                     it.copy(
                         phase = DialoguePhase.AWAITING_ITEM_CHOICE,
@@ -321,9 +356,9 @@ class DriveSessionController(
                 return
             }
             allLoadedItems = smart.items
-            readPage(smart.folderTitle, pageIndex = 0, autoListenMic = autoListenMic)
+            readPage(smart.folderTitle, pageIndex = 0, autoListenMic = autoListenMic, isSmartPicks = smart.isSmartSuggestions)
         }.onFailure { err ->
-            val msg = err.message ?: "Couldn't browse ${slot.appLabel}."
+            val msg = err.message ?: "Couldn't reach ${slot.appLabel}."
             _state.update {
                 it.copy(
                     phase = DialoguePhase.ERROR,
@@ -332,24 +367,58 @@ class DriveSessionController(
                     statusDetail = "Check app connection in Apps tab"
                 )
             }
-            voiceTtsManager.speak("I couldn't connect to ${slot.appLabel}. Check the Apps tab to configure it.", cachedSettings)
+            voiceTtsManager.speak("I couldn't connect to ${slot.appLabel}. Check the Apps tab when you're parked.", cachedSettings)
         }
     }
 
-    private suspend fun readPage(folderTitle: String, pageIndex: Int, autoListenMic: Boolean) {
-        val pageSize = cachedSettings.maxSpokenItems
+    private fun buildNaturalSpokenPrompt(
+        slice: List<BrowseMediaItem>,
+        pageIndex: Int,
+        hasMore: Boolean,
+        isSmartPicks: Boolean
+    ): String {
+        val cleaned = slice.map { VoiceCommandParser.cleanTitleForSpeech(it.title) }
+        val moreHint = if (hasMore) " Or say more." else ""
+
+        return when (cleaned.size) {
+            1 -> "Up first is ${cleaned[0]}. Want me to play it?"
+            2 -> if (pageIndex == 0 && slice[0].isRemembered) {
+                "Want ${cleaned[0]} again, or ${cleaned[1]}?"
+            } else {
+                "I've got ${cleaned[0]}, or ${cleaned[1]}. Which one?"
+            }
+            else -> {
+                val head = cleaned.dropLast(1).joinToString(", ")
+                val tail = cleaned.last()
+                val opener = when {
+                    pageIndex > 0 -> "Next up: "
+                    isSmartPicks && slice[0].isRemembered -> "How about ${cleaned[0]} again? Or I also have "
+                    else -> "Here are a few picks: "
+                }
+                val body = if (pageIndex == 0 && isSmartPicks && slice[0].isRemembered) {
+                    val rest = cleaned.drop(1)
+                    if (rest.size == 1) rest[0]
+                    else "${rest.dropLast(1).joinToString(", ")}, or ${rest.last()}"
+                } else {
+                    "$head, or $tail"
+                }
+                "$opener$body.$moreHint"
+            }
+        }
+    }
+
+    private suspend fun readPage(
+        folderTitle: String,
+        pageIndex: Int,
+        autoListenMic: Boolean,
+        isSmartPicks: Boolean = false
+    ) {
+        val pageSize = cachedSettings.maxSpokenItems.coerceIn(2, 6)
         val start = pageIndex * pageSize
         val slice = allLoadedItems.drop(start).take(pageSize)
         val hasMore = start + pageSize < allLoadedItems.size
 
-        val spokenList = slice.mapIndexed { idx, item ->
-            val number = idx + 1
-            val sub = item.subtitle?.takeIf { it.isNotBlank() && it.length < 35 }?.let { " — $it" } ?: ""
-            "$number, ${item.title}$sub"
-        }.joinToString(". ")
-
-        val moreHint = if (hasMore) " Or say more for additional options." else ""
-        val prompt = "From $folderTitle: $spokenList. Which number would you like?$moreHint"
+        val prompt = buildNaturalSpokenPrompt(slice, pageIndex, hasMore, isSmartPicks)
 
         _state.update {
             it.copy(
@@ -380,7 +449,7 @@ class DriveSessionController(
     }
 
     private suspend fun listenForItemChoice() {
-        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening for your choice...") }
+        _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening...") }
         val options = _state.value.currentOptions
         when (val result = voiceTtsManager.listenOnce(cachedSettings) { partial ->
             _state.update { it.copy(lastHeardText = partial) }
@@ -388,22 +457,26 @@ class DriveSessionController(
             is ListenResult.Heard -> {
                 _state.update { it.copy(lastHeardText = result.candidates.firstOrNull().orEmpty()) }
                 when (val cmd = VoiceCommandParser.parseOption(result.candidates, options)) {
-                    is ParsedCommand.PickOption -> selectItem(options[cmd.index])
+                    is ParsedCommand.PickOption -> selectItemInternal(options[cmd.index])
+                    is ParsedCommand.PickCategory -> handleCategoryChosen(cmd.category, autoListenMic = true)
                     is ParsedCommand.MoreOptions -> {
                         if (_state.value.hasMoreOptions) showMoreOptions()
-                        else _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE, statusDetail = "No more items.") }
+                        else {
+                            voiceTtsManager.speak("That's all I found. Say a name or tap one on screen.", cachedSettings)
+                            _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE, statusDetail = "No more items.") }
+                        }
                     }
                     is ParsedCommand.Repeat -> {
                         voiceTtsManager.speak(_state.value.promptText, cachedSettings)
                         _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE) }
                     }
                     is ParsedCommand.GoBack -> askCategory(autoListenMic = true)
-                    is ParsedCommand.ResumeCurrent -> handleQuickResume()
+                    is ParsedCommand.ResumeCurrent -> handleQuickResume(_state.value.selectedCategory ?: MediaCategory.PODCASTS)
                     is ParsedCommand.Cancel -> finishCancelled()
                     else -> _state.update {
                         it.copy(
                             phase = DialoguePhase.AWAITING_ITEM_CHOICE,
-                            statusDetail = "Tap an item or say a number (1–${options.size})."
+                            statusDetail = "Say a name, a number, or tap an option."
                         )
                     }
                 }
@@ -421,103 +494,146 @@ class DriveSessionController(
 
     fun selectItem(item: BrowseMediaItem) {
         activeJob?.cancel()
-        activeJob = scope.launch {
-            val category = _state.value.selectedCategory ?: MediaCategory.MUSIC
-            val slot = cachedSettings.slotFor(category)
+        activeJob = scope.launch { selectItemInternal(item) }
+    }
 
-            // If item is a browsable container (like a Podcast show in AntennaPod), drill into episodes!
-            if (item.isBrowsable && !item.isPlayable) {
-                if (_state.value.isTestDialogueMode) {
-                    allLoadedItems = listOf(
-                        BrowseMediaItem("test_ep1", "Latest from ${item.title}", "32 min", false, true),
-                        BrowseMediaItem("test_ep2", "Previous Episode", "41 min", false, true)
-                    )
-                    readPage(item.title, pageIndex = 0, autoListenMic = true)
-                    return@launch
-                }
+    private suspend fun selectItemInternal(item: BrowseMediaItem) {
+        val category = _state.value.selectedCategory ?: MediaCategory.MUSIC
+        val slot = cachedSettings.slotFor(category)
 
-                _state.update {
-                    it.copy(phase = DialoguePhase.BROWSING_APP, statusDetail = "Loading ${item.title}...")
-                }
-                val children = mediaBrowserRepository.browseChildren(
-                    slot.packageName,
-                    slot.serviceClassName,
-                    item.mediaId
+        // If item is a browsable show/folder (e.g., an AntennaPod show!), drill into episodes cleanly.
+        if (item.isBrowsable && (!item.isPlayable || category == MediaCategory.PODCASTS)) {
+            if (_state.value.isTestDialogueMode) {
+                allLoadedItems = listOf(
+                    BrowseMediaItem("test_ep1", "Latest from ${item.title}", "32 min", false, true),
+                    BrowseMediaItem("test_ep2", "Previous Episode", "41 min", false, true)
                 )
-                children.onSuccess { list ->
-                    allLoadedItems = list
-                    readPage(item.title, pageIndex = 0, autoListenMic = true)
-                }.onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            phase = DialoguePhase.ERROR,
-                            errorMessage = err.message ?: "Failed loading ${item.title}"
-                        )
-                    }
-                }
-                return@launch
+                readPage(item.title, pageIndex = 0, autoListenMic = true)
+                return
             }
 
-            // Otherwise play the chosen item!
             _state.update {
-                it.copy(
-                    phase = DialoguePhase.STARTING_PLAYBACK,
-                    statusDetail = if (it.isTestDialogueMode) "Test selection complete" else "Starting ${item.title}..."
-                )
+                it.copy(phase = DialoguePhase.BROWSING_APP, statusDetail = "Loading ${item.title}...")
             }
-
-            val announcement = if (_state.value.isTestDialogueMode) {
-                "Test mode: would now play ${item.title} on ${slot.appLabel}. Have a safe drive."
-            } else {
-                "Starting ${item.title} on ${slot.appLabel}. Have a safe drive."
-            }
-
-            val success = if (_state.value.isTestDialogueMode) {
-                true
-            } else {
-                mediaBrowserRepository.playMediaItem(slot.packageName, slot.serviceClassName, item.mediaId).isSuccess
-            }
-
-            voiceTtsManager.speak(announcement, cachedSettings)
-
-            driveLogDao.insertLog(
-                DriveLogEntity(
-                    timestampMs = System.currentTimeMillis(),
-                    triggerSource = _state.value.triggerDeviceName ?: "Manual Cockpit",
-                    categoryName = category.displayName,
-                    appLabel = slot.appLabel,
-                    chosenTitle = item.title,
-                    wasSuccessful = success,
-                    isTestMode = _state.value.isTestDialogueMode
-                )
+            val children = mediaBrowserRepository.browseChildren(
+                slot.packageName,
+                slot.serviceClassName,
+                item.mediaId
             )
-
-            _state.update {
-                it.copy(
-                    phase = if (success) DialoguePhase.DONE else DialoguePhase.ERROR,
-                    promptText = announcement,
-                    launchedItemTitle = item.title,
-                    errorMessage = if (success) null else "Could not start playback in ${slot.appLabel}."
-                )
+            val list = children.getOrNull()
+            if (!list.isNullOrEmpty()) {
+                allLoadedItems = list
+                // Remember chosen podcast show so it surfaces faster next time!
+                rememberSelection(slot.packageName, slot.appLabel, category, item)
+                readPage(item.title, pageIndex = 0, autoListenMic = true)
+                return
             }
+            // If browsing returned empty, fall through and try playing the item directly
+            if (!item.isPlayable) {
+                val msg = "No episodes found in ${item.title}."
+                voiceTtsManager.speak(msg, cachedSettings)
+                _state.update { it.copy(phase = DialoguePhase.ERROR, errorMessage = msg, promptText = msg) }
+                return
+            }
+        }
+
+        // Play the chosen item and WAIT for playback state confirmation!
+        val spokenTitle = VoiceCommandParser.cleanTitleForSpeech(item.title)
+        _state.update {
+            it.copy(
+                phase = DialoguePhase.STARTING_PLAYBACK,
+                statusDetail = if (it.isTestDialogueMode) "Test mode complete" else "Starting $spokenTitle..."
+            )
+        }
+
+        val playResult = if (_state.value.isTestDialogueMode) {
+            Result.success(Unit)
+        } else {
+            mediaBrowserRepository.playMediaItem(slot.packageName, slot.serviceClassName, item.mediaId)
+        }
+
+        val success = playResult.isSuccess
+        val announcement = when {
+            _state.value.isTestDialogueMode -> "Test mode — would play $spokenTitle."
+            success -> "Playing $spokenTitle."
+            else -> "${slot.appLabel} didn't start playback. You can try another option or open the app once."
+        }
+
+        voiceTtsManager.speak(announcement, cachedSettings)
+
+        if (success && !_state.value.isTestDialogueMode) {
+            rememberSelection(slot.packageName, slot.appLabel, category, item)
+        }
+
+        driveLogDao.insertLog(
+            DriveLogEntity(
+                timestampMs = System.currentTimeMillis(),
+                triggerSource = _state.value.triggerDeviceName ?: "Manual Cockpit",
+                categoryName = category.displayName,
+                appLabel = slot.appLabel,
+                chosenTitle = item.title,
+                wasSuccessful = success,
+                isTestMode = _state.value.isTestDialogueMode
+            )
+        )
+
+        _state.update {
+            it.copy(
+                phase = if (success) DialoguePhase.DONE else DialoguePhase.ERROR,
+                promptText = announcement,
+                launchedItemTitle = if (success) item.title else null,
+                errorMessage = if (success) null else (playResult.exceptionOrNull()?.message ?: "Could not start playback in ${slot.appLabel}.")
+            )
         }
     }
 
-    private suspend fun handleQuickResume() {
-        val category = _state.value.selectedCategory ?: MediaCategory.PODCASTS
+    private suspend fun rememberSelection(
+        packageName: String,
+        appLabel: String,
+        category: MediaCategory,
+        item: BrowseMediaItem
+    ) {
+        val existing = mediaHistoryDao.find(packageName, item.mediaId)
+        mediaHistoryDao.upsert(
+            MediaHistoryEntity(
+                packageName = packageName,
+                mediaId = item.mediaId,
+                categoryName = category.displayName,
+                appLabel = appLabel,
+                title = item.title,
+                subtitle = item.subtitle,
+                isBrowsable = item.isBrowsable,
+                isPlayable = item.isPlayable,
+                playCount = (existing?.playCount ?: 0) + 1,
+                lastPlayedMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun handleQuickResume(category: MediaCategory) {
         val slot = cachedSettings.slotFor(category)
-        val ok = if (_state.value.isTestDialogueMode) {
-            true
-        } else {
-            mediaBrowserRepository.resumePlayback(slot.packageName, slot.serviceClassName).isSuccess
+        _state.update {
+            it.copy(
+                selectedCategory = category,
+                activeAppName = slot.appLabel,
+                phase = DialoguePhase.STARTING_PLAYBACK,
+                statusDetail = "Resuming ${slot.appLabel}..."
+            )
         }
-        val msg = if (ok) "Resuming ${slot.appLabel}. Have a safe drive." else "Couldn't resume ${slot.appLabel}."
+        val result = if (_state.value.isTestDialogueMode) {
+            Result.success(Unit)
+        } else {
+            mediaBrowserRepository.resumePlayback(slot.packageName, slot.serviceClassName)
+        }
+        val ok = result.isSuccess
+        val msg = if (ok) "Resuming ${slot.appLabel}." else "Couldn't resume ${slot.appLabel}."
         voiceTtsManager.speak(msg, cachedSettings)
         _state.update {
             it.copy(
                 phase = if (ok) DialoguePhase.DONE else DialoguePhase.ERROR,
                 promptText = msg,
-                launchedItemTitle = "Resumed playback"
+                launchedItemTitle = if (ok) "Resumed playback" else null,
+                errorMessage = if (ok) null else result.exceptionOrNull()?.message
             )
         }
     }
@@ -528,7 +644,7 @@ class DriveSessionController(
     }
 
     private suspend fun finishCancelled() {
-        voiceTtsManager.speak("Okay, enjoy your drive.", cachedSettings)
+        voiceTtsManager.speak("Okay, drive safe.", cachedSettings)
         cancelSession()
     }
 
@@ -547,9 +663,9 @@ class DriveSessionController(
         activeJob?.cancel()
         activeJob = scope.launch {
             val settings = preferencesRepository.getSettings()
-            val sampleCar = settings.selectedCarNames.values.firstOrNull() ?: "your car"
+            val sampleCar = settings.primaryCarDisplayName() ?: "your car"
             voiceTtsManager.speak(
-                "Connected to $sampleCar. What would you like to listen to? Music, podcasts, or an audiobook?",
+                "Connected to $sampleCar. What are you in the mood for — music, podcasts, or a book?",
                 settings
             )
         }

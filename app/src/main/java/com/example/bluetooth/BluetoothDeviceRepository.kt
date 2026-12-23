@@ -24,7 +24,10 @@ class BluetoothDeviceRepository(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun getPairedDevices(selectedAddresses: Set<String>): List<PairedBluetoothDevice> {
+    fun getPairedDevices(
+        selectedAddresses: Set<String>,
+        aliases: Map<String, String> = emptyMap()
+    ): List<PairedBluetoothDevice> {
         if (!hasBluetoothPermission()) return emptyList()
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = manager?.adapter ?: return emptyList()
@@ -39,12 +42,13 @@ class BluetoothDeviceRepository(private val context: Context) {
                 name = name,
                 address = device.address,
                 isLikelyCarAudio = isCar,
-                isSelectedTrigger = selectedAddresses.contains(device.address)
+                isSelectedTrigger = selectedAddresses.contains(device.address),
+                alias = aliases[device.address]
             )
         }.sortedWith(
             compareByDescending<PairedBluetoothDevice> { it.isSelectedTrigger }
                 .thenByDescending { it.isLikelyCarAudio }
-                .thenBy { it.name.lowercase() }
+                .thenBy { it.effectiveName.lowercase() }
         )
     }
 
