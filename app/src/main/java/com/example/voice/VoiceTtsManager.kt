@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -16,6 +17,7 @@ import android.view.KeyEvent
 import com.example.data.model.DriveCueSettings
 import com.example.data.model.TtsEngineInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -182,8 +184,17 @@ class VoiceTtsManager(private val context: Context) {
         }
     }
 
+    private fun playListenChime() {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 38)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
+            tone.release()
+        }
+    }
+
     suspend fun listenOnce(
         settings: DriveCueSettings,
+        playCue: Boolean = true,
         onPartial: (String) -> Unit = {}
     ): ListenResult = withContext(Dispatchers.Main) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -194,6 +205,13 @@ class VoiceTtsManager(private val context: Context) {
         }
 
         stopListening()
+
+        // Let the tail of TTS / car Bluetooth echo settle so the mic doesn't trigger false no-match
+        delay(280L)
+        if (playCue) {
+            playListenChime()
+            delay(130L)
+        }
 
         val result = withTimeoutOrNull((settings.listenTimeoutSeconds + 2) * 1000L) {
             suspendCancellableCoroutine { cont ->
@@ -207,6 +225,8 @@ class VoiceTtsManager(private val context: Context) {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
+                        val fatal = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                         val msg = when (error) {
                             SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that."
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard."
@@ -218,7 +238,7 @@ class VoiceTtsManager(private val context: Context) {
                         }
                         runCatching { recognizer.destroy() }
                         if (speechRecognizer === recognizer) speechRecognizer = null
-                        if (cont.isActive) cont.resume(ListenResult.Error(msg))
+                        if (cont.isActive) cont.resume(ListenResult.Error(msg, isUnavailable = fatal))
                     }
 
                     override fun onResults(results: Bundle?) {

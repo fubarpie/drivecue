@@ -93,30 +93,58 @@ class DriveSessionController(
     ) {
         cancelSession()
         activeJob = scope.launch {
-            cachedSettings = preferencesRepository.getSettings()
-            val label = triggerDeviceName?.takeIf { it.isNotBlank() }
-                ?: cachedSettings.primaryCarDisplayName()
-            _state.value = DriveSessionState(
-                isActive = true,
-                isTestDialogueMode = useTestDialogueMode,
-                triggerDeviceName = label,
-                phase = if (!skipDelay && cachedSettings.connectDelaySeconds > 0) {
-                    DialoguePhase.WAITING_DELAY
-                } else {
-                    DialoguePhase.SPEAKING
-                },
-                statusDetail = if (useTestDialogueMode) "Dialogue Test Mode" else "Live MediaBrowser"
-            )
-
-            if (!skipDelay && cachedSettings.connectDelaySeconds > 0) {
-                delay(cachedSettings.connectDelaySeconds * 1000L)
-            }
-
-            // Pause/silence anything currently playing across the whole selection process
-            voiceTtsManager.beginSessionAudioHold(cachedSettings.duckAudioDuringSpeech)
-
-            askCategory(autoListenMic)
+            runSessionInternal(triggerDeviceName, useTestDialogueMode, skipDelay, autoListenMic)
         }
+    }
+
+    /**
+     * Runs the complete multi-turn voice dialogue in the caller's coroutine scope and suspends
+     * until playback begins, an error ends the prompt, or the user cancels. Used by
+     * DrivePromptService to execute 100% hands-free on the lock screen.
+     */
+    suspend fun startSessionAndAwaitCompletion(
+        triggerDeviceName: String? = null,
+        useTestDialogueMode: Boolean = false,
+        skipDelay: Boolean = false,
+        autoListenMic: Boolean = true
+    ) {
+        cancelSession()
+        val job = scope.launch {
+            runSessionInternal(triggerDeviceName, useTestDialogueMode, skipDelay, autoListenMic)
+        }
+        activeJob = job
+        job.join()
+    }
+
+    private suspend fun runSessionInternal(
+        triggerDeviceName: String?,
+        useTestDialogueMode: Boolean,
+        skipDelay: Boolean,
+        autoListenMic: Boolean
+    ) {
+        cachedSettings = preferencesRepository.getSettings()
+        val label = triggerDeviceName?.takeIf { it.isNotBlank() }
+            ?: cachedSettings.primaryCarDisplayName()
+        _state.value = DriveSessionState(
+            isActive = true,
+            isTestDialogueMode = useTestDialogueMode,
+            triggerDeviceName = label,
+            phase = if (!skipDelay && cachedSettings.connectDelaySeconds > 0) {
+                DialoguePhase.WAITING_DELAY
+            } else {
+                DialoguePhase.SPEAKING
+            },
+            statusDetail = if (useTestDialogueMode) "Dialogue Test Mode" else "Live MediaBrowser"
+        )
+
+        if (!skipDelay && cachedSettings.connectDelaySeconds > 0) {
+            delay(cachedSettings.connectDelaySeconds * 1000L)
+        }
+
+        // Pause/silence anything currently playing across the whole selection process
+        voiceTtsManager.beginSessionAudioHold(cachedSettings.duckAudioDuringSpeech)
+
+        askCategory(autoListenMic)
     }
 
     private suspend fun askCategory(autoListenMic: Boolean) {
@@ -172,7 +200,7 @@ class DriveSessionController(
         }
     }
 
-    private suspend fun listenForCategory() {
+    private suspend fun listenForCategory(attempt: Int = 0) {
         _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening...") }
         val remembered = mediaHistoryDao.getAllRecent()
 
@@ -195,26 +223,51 @@ class DriveSessionController(
                     }
                     is ParsedCommand.ResumeCurrent -> handleQuickResume(_state.value.selectedCategory ?: MediaCategory.PODCASTS)
                     is ParsedCommand.Repeat -> {
+                        _state.update { it.copy(phase = DialoguePhase.SPEAKING) }
                         voiceTtsManager.speak(_state.value.promptText, cachedSettings)
-                        _state.update { it.copy(phase = DialoguePhase.AWAITING_CATEGORY) }
+                        listenForCategory(attempt = attempt)
                     }
                     is ParsedCommand.Cancel -> finishCancelled()
                     else -> {
-                        val retry = "Sorry, I didn't catch that. Say music, podcasts, or a book."
-                        _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = retry) }
-                        voiceTtsManager.speak(retry, cachedSettings)
-                        _state.update { it.copy(phase = DialoguePhase.AWAITING_CATEGORY) }
+                        if (attempt < 2) {
+                            val retry = "Sorry, I didn't catch that. Say music, podcasts, or a book."
+                            _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = retry) }
+                            voiceTtsManager.speak(retry, cachedSettings)
+                            listenForCategory(attempt = attempt + 1)
+                        } else {
+                            finishNoResponse("I'll pause here. Tap DriveCue whenever you're ready.")
+                        }
                     }
                 }
             }
             is ListenResult.Error -> {
-                _state.update {
-                    it.copy(
-                        phase = DialoguePhase.AWAITING_CATEGORY,
-                        statusDetail = result.message
-                    )
+                if (result.isUnavailable) {
+                    voiceTtsManager.speak("Voice input isn't available right now. Check microphone permission in Setup.", cachedSettings)
+                    voiceTtsManager.releaseSessionAudioHold()
+                    _state.update {
+                        it.copy(phase = DialoguePhase.AWAITING_CATEGORY, statusDetail = result.message)
+                    }
+                } else if (attempt < 1) {
+                    val nudge = "Say music, podcasts, or a book."
+                    _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = nudge, statusDetail = result.message) }
+                    voiceTtsManager.speak(nudge, cachedSettings)
+                    listenForCategory(attempt = attempt + 1)
+                } else {
+                    finishNoResponse("No problem — ask again when you're ready.")
                 }
             }
+        }
+    }
+
+    private suspend fun finishNoResponse(spokenNote: String) {
+        voiceTtsManager.speak(spokenNote, cachedSettings)
+        voiceTtsManager.releaseSessionAudioHold()
+        _state.update {
+            it.copy(
+                phase = DialoguePhase.IDLE,
+                isActive = false,
+                statusDetail = spokenNote
+            )
         }
     }
 
@@ -269,7 +322,7 @@ class DriveSessionController(
         browseAndReadCategory(category, PodcastBrowseMode.RECENT_EPISODES, autoListenMic)
     }
 
-    private suspend fun listenForPodcastMode() {
+    private suspend fun listenForPodcastMode(attempt: Int = 0) {
         _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Queue, recent, or a show?") }
         when (val result = voiceTtsManager.listenOnce(cachedSettings) { partial ->
             _state.update { it.copy(lastHeardText = partial) }
@@ -286,23 +339,33 @@ class DriveSessionController(
                     is ParsedCommand.GoBack -> askCategory(autoListenMic = true)
                     is ParsedCommand.Cancel -> finishCancelled()
                     is ParsedCommand.Repeat -> {
+                        _state.update { it.copy(phase = DialoguePhase.SPEAKING) }
                         voiceTtsManager.speak(_state.value.promptText, cachedSettings)
-                        _state.update { it.copy(phase = DialoguePhase.AWAITING_PODCAST_MODE) }
+                        listenForPodcastMode(attempt = attempt)
                     }
-                    else -> _state.update {
-                        it.copy(
-                            phase = DialoguePhase.AWAITING_PODCAST_MODE,
-                            statusDetail = "Say queue, recent, or shows."
-                        )
+                    else -> {
+                        if (attempt < 2) {
+                            val retry = "Say queue, recent episodes, or shows."
+                            _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = retry) }
+                            voiceTtsManager.speak(retry, cachedSettings)
+                            listenForPodcastMode(attempt = attempt + 1)
+                        } else {
+                            finishNoResponse("I'll pause here. Tap DriveCue whenever you're ready.")
+                        }
                     }
                 }
             }
             is ListenResult.Error -> {
-                _state.update {
-                    it.copy(
-                        phase = DialoguePhase.AWAITING_PODCAST_MODE,
-                        statusDetail = result.message
-                    )
+                if (result.isUnavailable) {
+                    voiceTtsManager.releaseSessionAudioHold()
+                    _state.update { it.copy(phase = DialoguePhase.AWAITING_PODCAST_MODE, statusDetail = result.message) }
+                } else if (attempt < 1) {
+                    val nudge = "Queue, recent, or shows?"
+                    _state.update { it.copy(phase = DialoguePhase.SPEAKING, promptText = nudge, statusDetail = result.message) }
+                    voiceTtsManager.speak(nudge, cachedSettings)
+                    listenForPodcastMode(attempt = attempt + 1)
+                } else {
+                    finishNoResponse("No problem — ask again when you're ready.")
                 }
             }
         }
@@ -457,7 +520,7 @@ class DriveSessionController(
         }
     }
 
-    private suspend fun listenForItemChoice() {
+    private suspend fun listenForItemChoice(attempt: Int = 0) {
         _state.update { it.copy(phase = DialoguePhase.LISTENING, statusDetail = "Listening...") }
         val options = _state.value.currentOptions
         when (val result = voiceTtsManager.listenOnce(cachedSettings) { partial ->
@@ -471,31 +534,41 @@ class DriveSessionController(
                     is ParsedCommand.MoreOptions -> {
                         if (_state.value.hasMoreOptions) showMoreOptions()
                         else {
-                            voiceTtsManager.speak("That's all I found. Say a name or tap one on screen.", cachedSettings)
-                            _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE, statusDetail = "No more items.") }
+                            voiceTtsManager.speak("That's all I found. Say a name or a number.", cachedSettings)
+                            listenForItemChoice(attempt = attempt + 1)
                         }
                     }
                     is ParsedCommand.Repeat -> {
+                        _state.update { it.copy(phase = DialoguePhase.SPEAKING) }
                         voiceTtsManager.speak(_state.value.promptText, cachedSettings)
-                        _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE) }
+                        listenForItemChoice(attempt = attempt)
                     }
                     is ParsedCommand.GoBack -> askCategory(autoListenMic = true)
                     is ParsedCommand.ResumeCurrent -> handleQuickResume(_state.value.selectedCategory ?: MediaCategory.PODCASTS)
                     is ParsedCommand.Cancel -> finishCancelled()
-                    else -> _state.update {
-                        it.copy(
-                            phase = DialoguePhase.AWAITING_ITEM_CHOICE,
-                            statusDetail = "Say a name, a number, or tap an option."
-                        )
+                    else -> {
+                        if (attempt < 2) {
+                            val retry = "Say a name or number, or say more."
+                            _state.update { it.copy(phase = DialoguePhase.SPEAKING, statusDetail = retry) }
+                            voiceTtsManager.speak(retry, cachedSettings)
+                            listenForItemChoice(attempt = attempt + 1)
+                        } else {
+                            finishNoResponse("I'll pause here. Tap DriveCue whenever you're ready.")
+                        }
                     }
                 }
             }
             is ListenResult.Error -> {
-                _state.update {
-                    it.copy(
-                        phase = DialoguePhase.AWAITING_ITEM_CHOICE,
-                        statusDetail = result.message
-                    )
+                if (result.isUnavailable) {
+                    voiceTtsManager.releaseSessionAudioHold()
+                    _state.update { it.copy(phase = DialoguePhase.AWAITING_ITEM_CHOICE, statusDetail = result.message) }
+                } else if (attempt < 1) {
+                    val nudge = "Which one would you like?"
+                    _state.update { it.copy(phase = DialoguePhase.SPEAKING, statusDetail = result.message) }
+                    voiceTtsManager.speak(nudge, cachedSettings)
+                    listenForItemChoice(attempt = attempt + 1)
+                } else {
+                    finishNoResponse("No problem — ask again when you're ready.")
                 }
             }
         }

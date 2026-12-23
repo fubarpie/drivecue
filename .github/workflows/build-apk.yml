@@ -43,22 +43,22 @@ jobs:
           fi
 
       - name: Prepare debug keystore
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            echo "Restoring debug.keystore from debug.keystore.base64"
+          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+            echo "Restoring debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64"
+            printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
+            echo "Restoring debug.keystore from committed debug.keystore.base64"
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
           else
-            echo "debug.keystore.base64 not found; generating matching debug.keystore"
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            echo "::error::Neither DEBUG_KEYSTORE_BASE64 secret nor debug.keystore.base64 file found. Refusing to generate a random signing key that would break APK updates."
+            exit 1
           fi
+          SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 'SHA256:' | sed 's/.*SHA256: *//')
+          echo "KEYSTORE_SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "Using signing key SHA-256: $SHA256"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -96,10 +96,12 @@ jobs:
           body: |
             Automated Android APK build for **DriveCue** from commit `${{ github.sha }}`.
 
+            **Signing SHA-256:** `${{ env.KEYSTORE_SHA256 }}`
+
             ### Install on your phone
             1. Download **DriveCue-debug.apk** below.
             2. Open the file and allow installing unknown apps for your browser/Files app if prompted.
-            3. Updates built from this workflow keep the same signing key so you can install directly over previous builds.
+            3. To keep the signing key permanent across future AI Studio syncs, add `DEBUG_KEYSTORE_BASE64` as a GitHub Repository Secret.
           files: release-assets/DriveCue-debug.apk
           make_latest: true
           target_commitish: ${{ github.sha }}

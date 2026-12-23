@@ -65,6 +65,7 @@ object NotificationHelper {
             .setContentText(context.getString(R.string.notification_bt_connected_body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(contentPending)
             .addAction(0, context.getString(R.string.notification_action_start), contentPending)
@@ -87,13 +88,25 @@ object NotificationHelper {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val cancelIntent = Intent(context, DrivePromptService::class.java).apply {
+            action = DrivePromptService.ACTION_CANCEL_SESSION
+        }
+        val cancelPending = PendingIntent.getService(
+            context,
+            104,
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(context.getString(R.string.notification_active_session))
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setContentIntent(pending)
+            .addAction(0, context.getString(R.string.notification_action_dismiss), cancelPending)
             .build()
     }
 }
