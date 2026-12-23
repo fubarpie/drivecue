@@ -14,6 +14,7 @@ import com.example.data.model.MediaCategory
 import com.example.media.MediaBrowserRepository
 import com.example.media.MediaPlaybackController
 import com.example.media.PodcastBrowseMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,6 +86,27 @@ class DriveSessionController(
         }
     }
 
+    private fun launchSafe(block: suspend () -> Unit): Job = scope.launch {
+        try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { voiceTtsManager.releaseSessionAudioHold() }
+            val msg = t.message?.takeIf { it.isNotBlank() }
+                ?: "Something went wrong starting the voice prompt."
+            _state.update {
+                it.copy(
+                    isActive = false,
+                    phase = DialoguePhase.ERROR,
+                    promptText = msg,
+                    errorMessage = msg,
+                    statusDetail = "Tap Try Again or use a button below"
+                )
+            }
+        }
+    }
+
     fun startSession(
         triggerDeviceName: String? = null,
         useTestDialogueMode: Boolean = false,
@@ -92,7 +114,7 @@ class DriveSessionController(
         autoListenMic: Boolean = true
     ) {
         cancelSession()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             runSessionInternal(triggerDeviceName, useTestDialogueMode, skipDelay, autoListenMic)
         }
     }
@@ -109,7 +131,7 @@ class DriveSessionController(
         autoListenMic: Boolean = true
     ) {
         cancelSession()
-        val job = scope.launch {
+        val job = launchSafe {
             runSessionInternal(triggerDeviceName, useTestDialogueMode, skipDelay, autoListenMic)
         }
         activeJob = job
@@ -175,7 +197,7 @@ class DriveSessionController(
 
     fun triggerMicForCurrentPhase() {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             when (_state.value.phase) {
                 DialoguePhase.AWAITING_CATEGORY, DialoguePhase.IDLE, DialoguePhase.ERROR -> listenForCategory()
                 DialoguePhase.AWAITING_PODCAST_MODE -> listenForPodcastMode()
@@ -187,10 +209,10 @@ class DriveSessionController(
 
     fun repeatCurrentPrompt() {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             val currentPrompt = _state.value.promptText
             val returnPhase = _state.value.phase
-            if (currentPrompt.isBlank()) return@launch
+            if (currentPrompt.isBlank()) return@launchSafe
             _state.update { it.copy(phase = DialoguePhase.SPEAKING) }
             voiceTtsManager.speak(currentPrompt, cachedSettings)
             val resumePhase = if (returnPhase == DialoguePhase.SPEAKING || returnPhase == DialoguePhase.LISTENING) {
@@ -292,7 +314,7 @@ class DriveSessionController(
 
     fun selectCategory(category: MediaCategory) {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             cachedSettings = preferencesRepository.getSettings()
             handleCategoryChosen(category, autoListenMic = true)
         }
@@ -373,7 +395,7 @@ class DriveSessionController(
 
     fun selectPodcastMode(mode: PodcastBrowseMode) {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             cachedSettings = preferencesRepository.getSettings()
             browseAndReadCategory(MediaCategory.PODCASTS, mode, autoListenMic = true)
         }
@@ -412,6 +434,7 @@ class DriveSessionController(
         }
 
         val history = mediaHistoryDao.getTopForCategory(category.displayName)
+        mediaPlaybackController.disconnectIfPackage(slot.packageName)
         val browseResult = mediaBrowserRepository.loadSmartOptionsForCategory(slot, podcastMode, history)
         browseResult.onSuccess { smart ->
             if (smart.items.isEmpty()) {
@@ -512,7 +535,7 @@ class DriveSessionController(
 
     fun showMoreOptions() {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             val nextPage = _state.value.pageIndex + 1
             if (nextPage * cachedSettings.maxSpokenItems < allLoadedItems.size) {
                 readPage(_state.value.currentFolderTitle ?: "Options", nextPage, autoListenMic = true)
@@ -576,7 +599,7 @@ class DriveSessionController(
 
     fun selectItem(item: BrowseMediaItem) {
         activeJob?.cancel()
-        activeJob = scope.launch { selectItemInternal(item) }
+        activeJob = launchSafe { selectItemInternal(item) }
     }
 
     private suspend fun selectItemInternal(item: BrowseMediaItem) {
@@ -597,6 +620,7 @@ class DriveSessionController(
             _state.update {
                 it.copy(phase = DialoguePhase.BROWSING_APP, statusDetail = "Loading ${item.title}...")
             }
+            mediaPlaybackController.disconnectIfPackage(slot.packageName)
             val children = mediaBrowserRepository.browseChildren(
                 slot.packageName,
                 slot.serviceClassName,
@@ -659,6 +683,7 @@ class DriveSessionController(
         voiceTtsManager.speak("Playing $spokenTitle.", cachedSettings)
         voiceTtsManager.releaseSessionAudioHold()
 
+        mediaPlaybackController.disconnectIfPackage(slot.packageName)
         val playResult = mediaBrowserRepository.playMediaItem(
             slot.packageName,
             slot.serviceClassName,
@@ -764,6 +789,7 @@ class DriveSessionController(
         voiceTtsManager.speak("Resuming ${slot.appLabel}.", cachedSettings)
         voiceTtsManager.releaseSessionAudioHold()
 
+        mediaPlaybackController.disconnectIfPackage(slot.packageName)
         val result = mediaBrowserRepository.resumePlayback(slot.packageName, slot.serviceClassName)
         val ok = result.isSuccess
         if (ok) {
@@ -793,7 +819,7 @@ class DriveSessionController(
 
     fun goBackToCategories() {
         activeJob?.cancel()
-        activeJob = scope.launch { askCategory(autoListenMic = false) }
+        activeJob = launchSafe { askCategory(autoListenMic = false) }
     }
 
     private suspend fun finishCancelled() {
@@ -814,7 +840,7 @@ class DriveSessionController(
 
     fun testVoiceGreeting() {
         activeJob?.cancel()
-        activeJob = scope.launch {
+        activeJob = launchSafe {
             val settings = preferencesRepository.getSettings()
             val sampleCar = settings.primaryCarDisplayName() ?: "your car"
             voiceTtsManager.speak(

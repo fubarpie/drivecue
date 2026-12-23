@@ -270,6 +270,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testPlayItemFromBrowser(item: BrowseMediaItem) {
         val slot = _treeBrowser.value.slot ?: return
         viewModelScope.launch {
+            playbackController.disconnectIfPackage(slot.packageName)
             val result = mediaRepo.playMediaItem(slot.packageName, slot.serviceClassName, item.mediaId)
             _statusBannerMessage.value = if (result.isSuccess) {
                 "Sent play command for '${item.title}' to ${slot.appLabel}"
@@ -281,6 +282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadBrowserFolder(slot: CategorySlotConfig, parentId: String?) {
         viewModelScope.launch {
+            playbackController.disconnectIfPackage(slot.packageName)
             val result = mediaRepo.browseChildren(slot.packageName, slot.serviceClassName, parentId)
             result.onSuccess { list ->
                 _treeBrowser.update {

@@ -188,6 +188,21 @@ class MediaPlaybackController(
         detach()
     }
 
+    /**
+     * Releases the underlying MediaBrowserCompat connection if currently bound to [packageName]
+     * without clearing the mini-player UI card, preventing duplicate simultaneous client
+     * connections to services like Plexamp or AntennaPod during browse/play commands.
+     */
+    fun disconnectIfPackage(packageName: String) {
+        if (packageName.isBlank()) return
+        if (_playbackState.value.packageName == packageName) {
+            activeController?.let { runCatching { it.unregisterCallback(controllerCallback) } }
+            activeController = null
+            activeBrowser?.let { runCatching { it.disconnect() } }
+            activeBrowser = null
+        }
+    }
+
     fun detach() {
         activeController?.let { runCatching { it.unregisterCallback(controllerCallback) } }
         activeController = null

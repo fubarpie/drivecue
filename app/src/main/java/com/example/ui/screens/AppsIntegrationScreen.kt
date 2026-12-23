@@ -251,9 +251,8 @@ fun AppsIntegrationScreen(
                                 Button(
                                     onClick = {
                                         val effective = slot.copy(
-                                            serviceClassName = slot.serviceClassName.ifBlank {
-                                                info?.serviceClassName.orEmpty()
-                                            }
+                                            serviceClassName = info?.serviceClassName?.takeIf { it.isNotBlank() }
+                                                ?: slot.serviceClassName
                                         )
                                         onOpenTreeBrowser(effective)
                                     },

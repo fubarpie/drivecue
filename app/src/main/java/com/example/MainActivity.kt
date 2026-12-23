@@ -1,12 +1,16 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,9 +47,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -164,7 +170,24 @@ private fun DriveCueRoot(
     val treeBrowser by viewModel.treeBrowser.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.statusBannerMessage.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    var pendingStartTestMode by remember { mutableStateOf<Boolean?>(null) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val testMode = pendingStartTestMode
+        pendingStartTestMode = null
+        if (testMode != null) {
+            viewModel.startDriveSession(testMode = testMode)
+            navController.navigate(ROUTE_DRIVE) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     LaunchedEffect(bannerMessage) {
         bannerMessage?.let { msg ->
@@ -276,8 +299,17 @@ private fun DriveCueRoot(
                             hasBtPermission = hasBtPermission,
                             onToggleAutoTrigger = viewModel::setAutoTriggerEnabled,
                             onStartDrivePrompt = { testMode ->
-                                viewModel.startDriveSession(testMode = testMode)
-                                navigateTopLevel(ROUTE_DRIVE)
+                                val hasMic = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic || testMode) {
+                                    viewModel.startDriveSession(testMode = testMode)
+                                    navigateTopLevel(ROUTE_DRIVE)
+                                } else {
+                                    pendingStartTestMode = testMode
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
                             },
                             onStartCategory = { category ->
                                 viewModel.startCategoryDirect(category, testMode = false)

@@ -51,54 +51,97 @@ class MediaBrowserRepository(private val context: Context) {
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 7000L
+        private const val CONNECT_FALLBACK_TIMEOUT_MS = 4500L
         private const val LOAD_TIMEOUT_MS = 5500L
-        private const val PLAYBACK_CONFIRM_TIMEOUT_MS = 5200L
+        private const val CRAWL_SUBFOLDER_TIMEOUT_MS = 2800L
+        private const val CRAWL_TOTAL_BUDGET_MS = 9500L
+        private const val PLAYBACK_CONFIRM_TIMEOUT_MS = 6000L
         private const val MEDIA3_LIBRARY_ACTION = "androidx.media3.session.MediaLibraryService"
         private const val MEDIA3_SESSION_ACTION = "androidx.media3.session.MediaSessionService"
+    }
+
+    private data class ServiceCandidate(
+        val component: ComponentName,
+        val priority: Int,
+        val isMedia3: Boolean
+    )
+
+    private fun queryServiceCandidates(packageName: String? = null): List<ServiceCandidate> {
+        val pm = context.packageManager
+        val actions = listOf(
+            Triple(MediaBrowserServiceCompat.SERVICE_INTERFACE, 3, false),
+            Triple(MEDIA3_LIBRARY_ACTION, 2, true),
+            Triple(MEDIA3_SESSION_ACTION, 1, true)
+        )
+
+        val candidates = mutableListOf<ServiceCandidate>()
+        val seen = mutableSetOf<String>()
+
+        for ((action, priority, isMedia3) in actions) {
+            val intent = Intent(action).apply {
+                if (!packageName.isNullOrBlank()) setPackage(packageName)
+            }
+            val resolveInfos = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentServices(intent, 0)
+                }
+            }.getOrDefault(emptyList())
+
+            for (info in resolveInfos) {
+                val serviceInfo = info.serviceInfo ?: continue
+                val key = "${serviceInfo.packageName}/${serviceInfo.name}"
+                if (seen.add(key)) {
+                    candidates.add(
+                        ServiceCandidate(
+                            component = ComponentName(serviceInfo.packageName, serviceInfo.name),
+                            priority = priority,
+                            isMedia3 = isMedia3
+                        )
+                    )
+                }
+            }
+        }
+        return candidates
     }
 
     suspend fun discoverMediaApps(): List<DiscoveredMediaApp> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val discovered = linkedMapOf<String, DiscoveredMediaApp>()
+        val bestPriority = mutableMapOf<String, Int>()
 
-        val actions = listOf(
-            MediaBrowserServiceCompat.SERVICE_INTERFACE to false,
-            MEDIA3_LIBRARY_ACTION to true,
-            MEDIA3_SESSION_ACTION to true
-        )
+        for (candidate in queryServiceCandidates()) {
+            val pkg = candidate.component.packageName
+            val cls = candidate.component.className
+            val label = runCatching {
+                pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString()
+            }.getOrDefault(pkg)
 
-        for ((action, isMedia3) in actions) {
-            val intent = Intent(action)
-            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentServices(intent, 0)
+            val presetFor = MediaCategory.entries.firstOrNull {
+                it.presetPackage == pkg || it.fallbackPackage == pkg
             }
 
-            for (info in resolveInfos) {
-                val serviceInfo = info.serviceInfo ?: continue
-                val pkg = serviceInfo.packageName
-                val cls = serviceInfo.name
-                val label = runCatching {
-                    pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString()
-                }.getOrDefault(pkg)
+            val existing = discovered[pkg]
+            val currentBest = bestPriority[pkg] ?: 0
+            // Never overwrite a browsable MediaBrowserService (priority 3) or MediaLibraryService (2)
+            // with a non-browsable MediaSessionService (1) — fixes Plexamp discovery!
+            val shouldReplaceClass = existing == null || !existing.isInstalled || candidate.priority > currentBest
+            val hasMedia3 = existing?.supportsMedia3 == true || candidate.isMedia3
 
-                val presetFor = MediaCategory.entries.firstOrNull {
-                    it.presetPackage == pkg || it.fallbackPackage == pkg
-                }
-
-                val existing = discovered[pkg]
-                if (existing == null || (!existing.isInstalled) || (isMedia3 && !existing.supportsMedia3)) {
-                    discovered[pkg] = DiscoveredMediaApp(
-                        packageName = pkg,
-                        serviceClassName = cls,
-                        label = label,
-                        isInstalled = true,
-                        isPresetFor = presetFor,
-                        supportsMedia3 = existing?.supportsMedia3 == true || isMedia3
-                    )
-                }
+            if (shouldReplaceClass) {
+                bestPriority[pkg] = candidate.priority
+                discovered[pkg] = DiscoveredMediaApp(
+                    packageName = pkg,
+                    serviceClassName = cls,
+                    label = label,
+                    isInstalled = true,
+                    isPresetFor = presetFor,
+                    supportsMedia3 = hasMedia3
+                )
+            } else if (existing != null && hasMedia3 != existing.supportsMedia3) {
+                discovered[pkg] = existing.copy(supportsMedia3 = hasMedia3)
             }
         }
 
@@ -151,17 +194,47 @@ class MediaBrowserRepository(private val context: Context) {
         }
     }
 
+    suspend fun resolveServiceCandidates(
+        packageName: String,
+        preferredClassName: String
+    ): List<ComponentName> = withContext(Dispatchers.IO) {
+        val discovered = queryServiceCandidates(packageName)
+            .sortedByDescending { it.priority }
+
+        val ordered = mutableListOf<ComponentName>()
+        val seen = mutableSetOf<String>()
+        fun addUnique(c: ComponentName) {
+            if (seen.add(c.className)) ordered.add(c)
+        }
+
+        // Prefer the saved service class ONLY if it is a high-priority browsable service (MediaBrowserService or MediaLibraryService)
+        val preferredBrowsable = if (preferredClassName.isNotBlank()) {
+            discovered.firstOrNull { it.component.className == preferredClassName && it.priority >= 2 }
+        } else null
+        preferredBrowsable?.let { addUnique(it.component) }
+
+        // Next, try all browsable services ordered by priority (MediaBrowserServiceCompat first)
+        discovered.filter { it.priority >= 2 }.forEach { addUnique(it.component) }
+
+        // Then try saved class name if distinct (handles custom exported services)
+        if (preferredClassName.isNotBlank() && discovered.any { it.component.className == preferredClassName }) {
+            addUnique(ComponentName(packageName, preferredClassName))
+        }
+
+        // Finally try remaining session services
+        discovered.forEach { addUnique(it.component) }
+
+        // If queryIntentServices returned nothing (e.g. unusual OEM visibility), still try preferredClassName as last resort
+        if (ordered.isEmpty() && preferredClassName.isNotBlank()) {
+            addUnique(ComponentName(packageName, preferredClassName))
+        }
+        ordered
+    }
+
     suspend fun resolveServiceComponent(
         packageName: String,
         preferredClassName: String
-    ): ComponentName? = withContext(Dispatchers.IO) {
-        if (preferredClassName.isNotBlank()) {
-            return@withContext ComponentName(packageName, preferredClassName)
-        }
-        val apps = discoverMediaApps()
-        val match = apps.firstOrNull { it.packageName == packageName && it.serviceClassName.isNotBlank() }
-        match?.let { ComponentName(it.packageName, it.serviceClassName) }
-    }
+    ): ComponentName? = resolveServiceCandidates(packageName, preferredClassName).firstOrNull()
 
     suspend fun browseChildren(
         packageName: String,
@@ -169,10 +242,12 @@ class MediaBrowserRepository(private val context: Context) {
         parentId: String? = null,
         preferSuggested: Boolean = false
     ): Result<List<BrowseMediaItem>> {
-        val component = resolveServiceComponent(packageName, serviceClassName)
-            ?: return Result.failure(
+        val candidates = resolveServiceCandidates(packageName, serviceClassName)
+        if (candidates.isEmpty()) {
+            return Result.failure(
                 IllegalStateException("No Android Auto MediaBrowserService found for $packageName")
             )
+        }
 
         val rootHints = Bundle().apply {
             if (preferSuggested) {
@@ -181,17 +256,15 @@ class MediaBrowserRepository(private val context: Context) {
         }
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS + LOAD_TIMEOUT_MS) {
-                connectAndUseBrowser(component, rootHints) { browser ->
-                    val targetId = parentId ?: browser.root
-                    if (targetId.isBlank()) {
-                        return@connectAndUseBrowser Result.failure(
-                            IllegalStateException("Media app returned an empty browse root")
-                        )
-                    }
-                    loadChildrenSuspend(browser, targetId)
+            connectAndUseBrowserWithFallback(candidates, rootHints) { browser ->
+                val targetId = parentId ?: browser.root
+                if (targetId.isNullOrBlank()) {
+                    return@connectAndUseBrowserWithFallback Result.failure(
+                        IllegalStateException("Media app returned an empty browse root")
+                    )
                 }
-            } ?: Result.failure(IllegalStateException("Timed out connecting to media app"))
+                loadChildrenSuspend(browser, targetId)
+            }
         }
     }
 
@@ -209,10 +282,12 @@ class MediaBrowserRepository(private val context: Context) {
         podcastMode: PodcastBrowseMode = PodcastBrowseMode.RECENT_EPISODES,
         history: List<MediaHistoryEntity> = emptyList()
     ): Result<SmartBrowseResult> {
-        val component = resolveServiceComponent(slot.packageName, slot.serviceClassName)
-            ?: return Result.failure(
+        val candidates = resolveServiceCandidates(slot.packageName, slot.serviceClassName)
+        if (candidates.isEmpty()) {
+            return Result.failure(
                 IllegalStateException("${slot.appLabel} isn't exposing a browsable media service on this device.")
             )
+        }
 
         val rootHints = Bundle().apply {
             if (slot.category == MediaCategory.AUDIOBOOKS || podcastMode == PodcastBrowseMode.RESUME_QUEUE) {
@@ -223,77 +298,85 @@ class MediaBrowserRepository(private val context: Context) {
         val relevantHistory = history.filter { it.packageName == slot.packageName }
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS + LOAD_TIMEOUT_MS * 3) {
-                connectAndUseBrowser(component, rootHints) { browser ->
-                    // 1. Honor explicitly pinned folders first (if user configured one in Apps)
-                    val pinnedId = when (slot.category) {
-                        MediaCategory.PODCASTS -> when (podcastMode) {
-                            PodcastBrowseMode.RESUME_QUEUE -> slot.primaryFolderId
-                            PodcastBrowseMode.RECENT_EPISODES -> slot.secondaryFolderId ?: slot.primaryFolderId
-                            PodcastBrowseMode.SHOWS -> slot.secondaryFolderId
-                        }
-                        else -> slot.primaryFolderId
+            connectAndUseBrowserWithFallback(candidates, rootHints) { browser ->
+                // 1. Honor explicitly pinned folders first (if user configured one in Apps)
+                val pinnedId = when (slot.category) {
+                    MediaCategory.PODCASTS -> when (podcastMode) {
+                        PodcastBrowseMode.RESUME_QUEUE -> slot.primaryFolderId
+                        PodcastBrowseMode.RECENT_EPISODES -> slot.secondaryFolderId ?: slot.primaryFolderId
+                        PodcastBrowseMode.SHOWS -> slot.secondaryFolderId
                     }
+                    else -> slot.primaryFolderId
+                }
 
-                    if (!pinnedId.isNullOrBlank()) {
-                        val pinnedResult = loadChildrenSuspend(browser, pinnedId)
-                        val items = pinnedResult.getOrDefault(emptyList())
-                        if (items.isNotEmpty()) {
-                            val ranked = rankWithHistory(items, relevantHistory, slot.category)
-                            return@connectAndUseBrowser Result.success(
-                                SmartBrowseResult(
-                                    folderTitle = slot.primaryFolderTitle ?: slot.appLabel,
-                                    items = ranked,
-                                    isSmartSuggestions = true
-                                )
-                            )
-                        }
-                    }
-
-                    val rootItemsResult = loadChildrenSuspend(browser, browser.root)
-                    val rootItems = rootItemsResult.getOrElse { return@connectAndUseBrowser Result.failure(it) }
-                    if (rootItems.isEmpty()) {
-                        return@connectAndUseBrowser Result.success(
-                            SmartBrowseResult(slot.appLabel, emptyList())
-                        )
-                    }
-
-                    // 2. For MUSIC (especially Plexamp), crawl multiple folders to surface smart playable picks
-                    if (slot.category == MediaCategory.MUSIC) {
-                        val crawled = crawlPlayableSuggestions(
-                            browser = browser,
-                            rootItems = rootItems,
-                            priorityKeywords = listOf(
-                                "station", "radio", "mix", "recent", "playlist", "favorite", "favour", "top", "discover"
-                            ),
-                            maxFolders = 5,
-                            maxDepth = 2
-                        )
-                        val finalItems = if (crawled.isNotEmpty()) {
-                            rankWithHistory(crawled, relevantHistory, MediaCategory.MUSIC)
-                        } else {
-                            // Still prepend remembered favorites if the app returned sparse folders
-                            val fallbackHistory = relevantHistory.filter { it.isPlayable }.map {
-                                BrowseMediaItem(
-                                    mediaId = it.mediaId,
-                                    title = it.title,
-                                    subtitle = "Played before",
-                                    isBrowsable = it.isBrowsable,
-                                    isPlayable = true,
-                                    isRemembered = true,
-                                    suggestionReason = "Your favorite"
-                                )
-                            }
-                            (fallbackHistory + rootItems).distinctBy { it.mediaId }
-                        }
-                        return@connectAndUseBrowser Result.success(
+                if (!pinnedId.isNullOrBlank()) {
+                    val pinnedResult = loadChildrenSuspend(browser, pinnedId)
+                    val items = pinnedResult.getOrDefault(emptyList())
+                    if (items.isNotEmpty()) {
+                        val ranked = rankWithHistory(items, relevantHistory, slot.category)
+                        return@connectAndUseBrowserWithFallback Result.success(
                             SmartBrowseResult(
-                                folderTitle = "${slot.appLabel} Picks",
-                                items = finalItems,
+                                folderTitle = slot.primaryFolderTitle ?: slot.appLabel,
+                                items = ranked,
                                 isSmartSuggestions = true
                             )
                         )
                     }
+                }
+
+                val rootId = browser.root
+                if (rootId.isNullOrBlank()) {
+                    return@connectAndUseBrowserWithFallback Result.failure(
+                        IllegalStateException("${slot.appLabel} returned an empty browse root.")
+                    )
+                }
+
+                val rootItemsResult = loadChildrenSuspend(browser, rootId)
+                val rootItems = rootItemsResult.getOrElse {
+                    return@connectAndUseBrowserWithFallback Result.failure(it)
+                }
+                if (rootItems.isEmpty()) {
+                    return@connectAndUseBrowserWithFallback Result.success(
+                        SmartBrowseResult(slot.appLabel, emptyList())
+                    )
+                }
+
+                // 2. For MUSIC (especially Plexamp), crawl folders with a bounded budget so slow subfolders
+                //    never time out or discard the root items that already loaded.
+                if (slot.category == MediaCategory.MUSIC) {
+                    val crawled = crawlPlayableSuggestions(
+                        browser = browser,
+                        rootItems = rootItems,
+                        priorityKeywords = listOf(
+                            "station", "radio", "mix", "recent", "playlist", "favorite", "favour", "top", "discover"
+                        ),
+                        maxFolders = 4,
+                        maxDepth = 2
+                    )
+                    val finalItems = if (crawled.isNotEmpty()) {
+                        rankWithHistory(crawled, relevantHistory, MediaCategory.MUSIC)
+                    } else {
+                        val fallbackHistory = relevantHistory.filter { it.isPlayable }.map {
+                            BrowseMediaItem(
+                                mediaId = it.mediaId,
+                                title = it.title,
+                                subtitle = "Played before",
+                                isBrowsable = it.isBrowsable,
+                                isPlayable = true,
+                                isRemembered = true,
+                                suggestionReason = "Your favorite"
+                            )
+                        }
+                        (fallbackHistory + rootItems).distinctBy { it.mediaId }
+                    }
+                    return@connectAndUseBrowserWithFallback Result.success(
+                        SmartBrowseResult(
+                            folderTitle = "${slot.appLabel} Picks",
+                            items = finalItems,
+                            isSmartSuggestions = true
+                        )
+                    )
+                }
 
                     // 3. For AUDIOBOOKS (Absorb / Audiobookshelf), crawl past folders straight to playable books
                     if (slot.category == MediaCategory.AUDIOBOOKS) {
@@ -311,7 +394,7 @@ class MediaBrowserRepository(private val context: Context) {
                         } else {
                             rankWithHistory(rootItems, relevantHistory, MediaCategory.AUDIOBOOKS)
                         }
-                        return@connectAndUseBrowser Result.success(
+                        return@connectAndUseBrowserWithFallback Result.success(
                             SmartBrowseResult(
                                 folderTitle = "Your Books",
                                 items = finalItems,
@@ -344,7 +427,7 @@ class MediaBrowserRepository(private val context: Context) {
                         val children = loadChildrenSuspend(browser, bestFolder.mediaId).getOrDefault(emptyList())
                         if (children.isNotEmpty()) {
                             val ranked = rankWithHistory(children, relevantHistory, MediaCategory.PODCASTS)
-                            return@connectAndUseBrowser Result.success(
+                            return@connectAndUseBrowserWithFallback Result.success(
                                 SmartBrowseResult(
                                     folderTitle = bestFolder.title,
                                     items = ranked,
@@ -366,8 +449,7 @@ class MediaBrowserRepository(private val context: Context) {
                             items = rankWithHistory(items, relevantHistory, MediaCategory.PODCASTS)
                         )
                     )
-                }
-            } ?: Result.failure(IllegalStateException("Timed out browsing ${slot.appLabel}"))
+            }
         }
     }
 
@@ -412,16 +494,20 @@ class MediaBrowserRepository(private val context: Context) {
             }
             .take(maxFolders)
 
+        val startedAt = System.currentTimeMillis()
         for (folder in rankedFolders) {
-            if (collected.size >= 24) break
-            val children = loadChildrenSuspend(browser, folder.mediaId).getOrDefault(emptyList())
+            if (collected.size >= 18) break
+            if (System.currentTimeMillis() - startedAt > CRAWL_TOTAL_BUDGET_MS) break
+            delay(50L)
+            val children = loadChildrenSuspend(browser, folder.mediaId, CRAWL_SUBFOLDER_TIMEOUT_MS)
+                .getOrDefault(emptyList())
             val reasonLabel = folder.title.take(24)
 
             val playableChildren = children.filter { it.isPlayable }
             playableChildren.take(8).forEach { addPlayable(it, reasonLabel) }
 
             // If a folder contains mostly sub-folders (like Plexamp "Library" -> "Playlists" / "Stations"), peek one level deeper
-            if (playableChildren.size < 3 && maxDepth > 1) {
+            if (playableChildren.size < 3 && maxDepth > 1 && collected.size < 12) {
                 val subFolders = children
                     .filter { it.isBrowsable && !it.isPlayable }
                     .sortedByDescending { sub ->
@@ -429,11 +515,14 @@ class MediaBrowserRepository(private val context: Context) {
                         val idx = priorityKeywords.indexOfFirst { kw -> hay.contains(kw) }
                         if (idx >= 0) (priorityKeywords.size - idx) else 0
                     }
-                    .take(3)
+                    .take(2)
 
                 for (sub in subFolders) {
-                    if (collected.size >= 24) break
-                    val grandChildren = loadChildrenSuspend(browser, sub.mediaId).getOrDefault(emptyList())
+                    if (collected.size >= 18) break
+                    if (System.currentTimeMillis() - startedAt > CRAWL_TOTAL_BUDGET_MS) break
+                    delay(50L)
+                    val grandChildren = loadChildrenSuspend(browser, sub.mediaId, CRAWL_SUBFOLDER_TIMEOUT_MS)
+                        .getOrDefault(emptyList())
                     grandChildren.filter { it.isPlayable }.take(6).forEach {
                         addPlayable(it, sub.title.take(24))
                     }
@@ -510,17 +599,17 @@ class MediaBrowserRepository(private val context: Context) {
         serviceClassName: String,
         mediaId: String
     ): Result<Unit> {
-        val component = resolveServiceComponent(packageName, serviceClassName)
-            ?: return Result.failure(IllegalStateException("Media service not found for $packageName"))
+        val candidates = resolveServiceCandidates(packageName, serviceClassName)
+        if (candidates.isEmpty()) {
+            return Result.failure(IllegalStateException("Media service not found for $packageName"))
+        }
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS + PLAYBACK_CONFIRM_TIMEOUT_MS + 1000L) {
-                connectAndUseBrowser(component, Bundle()) { browser ->
-                    sendAndConfirmPlayback(browser) { controller ->
-                        controller.transportControls.playFromMediaId(mediaId, null)
-                    }
+            connectAndUseBrowserWithFallback(candidates, Bundle()) { browser ->
+                sendAndConfirmPlayback(browser) { controller ->
+                    controller.transportControls.playFromMediaId(mediaId, null)
                 }
-            } ?: Result.failure(IllegalStateException("Timed out waiting for playback to start"))
+            }
         }
     }
 
@@ -528,17 +617,17 @@ class MediaBrowserRepository(private val context: Context) {
         packageName: String,
         serviceClassName: String
     ): Result<Unit> {
-        val component = resolveServiceComponent(packageName, serviceClassName)
-            ?: return Result.failure(IllegalStateException("Media service not found for $packageName"))
+        val candidates = resolveServiceCandidates(packageName, serviceClassName)
+        if (candidates.isEmpty()) {
+            return Result.failure(IllegalStateException("Media service not found for $packageName"))
+        }
 
         return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(CONNECT_TIMEOUT_MS + PLAYBACK_CONFIRM_TIMEOUT_MS + 1000L) {
-                connectAndUseBrowser(component, Bundle()) { browser ->
-                    sendAndConfirmPlayback(browser) { controller ->
-                        controller.transportControls.play()
-                    }
+            connectAndUseBrowserWithFallback(candidates, Bundle()) { browser ->
+                sendAndConfirmPlayback(browser) { controller ->
+                    controller.transportControls.play()
                 }
-            } ?: Result.failure(IllegalStateException("Timed out resuming playback"))
+            }
         }
     }
 
@@ -634,65 +723,114 @@ class MediaBrowserRepository(private val context: Context) {
         }
     }
 
-    private suspend fun <T> connectAndUseBrowser(
-        component: ComponentName,
+    private suspend fun <T> connectAndUseBrowserWithFallback(
+        candidates: List<ComponentName>,
         rootHints: Bundle,
         action: suspend (MediaBrowserCompat) -> Result<T>
     ): Result<T> {
-        var browserRef: MediaBrowserCompat? = null
-        val connected = suspendCancellableCoroutine { cont ->
-            val callback = object : MediaBrowserCompat.ConnectionCallback() {
-                override fun onConnected() {
-                    if (cont.isActive) cont.resume(true)
-                }
+        val perCandidateTimeout = if (candidates.size > 1) CONNECT_FALLBACK_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+        var lastError: Throwable? = null
 
-                override fun onConnectionFailed() {
-                    if (cont.isActive) cont.resume(false)
+        for (component in candidates) {
+            val attempts = if (!rootHints.isEmpty) listOf(rootHints, Bundle()) else listOf(rootHints)
+            for (hints in attempts) {
+                val outcome = tryConnect(component, hints, perCandidateTimeout)
+                val browser = outcome.browser
+                if (outcome.connected && browser != null) {
+                    return try {
+                        action(browser)
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        Result.failure(e)
+                    } finally {
+                        runCatching { browser.disconnect() }
+                    }
+                } else {
+                    runCatching { browser?.disconnect() }
+                    lastError = outcome.error
                 }
-
-                override fun onConnectionSuspended() {
-                    if (cont.isActive) cont.resume(false)
-                }
-            }
-            val browser = MediaBrowserCompat(context, component, callback, rootHints)
-            browserRef = browser
-            cont.invokeOnCancellation {
-                runCatching { browser.disconnect() }
-            }
-            try {
-                browser.connect()
-            } catch (_: Exception) {
-                if (cont.isActive) cont.resume(false)
             }
         }
 
-        val browser = browserRef
-        if (!connected || browser == null) {
-            runCatching { browser?.disconnect() }
-            return Result.failure(
-                IllegalStateException("Could not connect to ${component.packageName}. Open the app once and ensure Android Auto browsing is allowed.")
+        val pkg = candidates.firstOrNull()?.packageName ?: "media app"
+        return Result.failure(
+            lastError ?: IllegalStateException(
+                "Could not connect to $pkg. Open the app once and ensure Android Auto browsing is allowed."
             )
-        }
+        )
+    }
 
-        return try {
-            action(browser)
-        } finally {
-            runCatching { browser.disconnect() }
+    private data class ConnectAttempt(
+        val connected: Boolean,
+        val browser: MediaBrowserCompat?,
+        val error: Throwable? = null
+    )
+
+    private suspend fun tryConnect(
+        component: ComponentName,
+        rootHints: Bundle,
+        timeoutMs: Long
+    ): ConnectAttempt {
+        var browserRef: MediaBrowserCompat? = null
+        val connected = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val callback = object : MediaBrowserCompat.ConnectionCallback() {
+                    override fun onConnected() {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onConnectionFailed() {
+                        if (cont.isActive) cont.resume(false)
+                    }
+
+                    override fun onConnectionSuspended() {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }
+                val browser = try {
+                    MediaBrowserCompat(context, component, callback, rootHints)
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(false)
+                    return@suspendCancellableCoroutine
+                }
+                browserRef = browser
+                cont.invokeOnCancellation {
+                    runCatching { browser.disconnect() }
+                }
+                try {
+                    browser.connect()
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        } ?: false
+
+        return if (connected && browserRef != null) {
+            ConnectAttempt(connected = true, browser = browserRef)
+        } else {
+            ConnectAttempt(
+                connected = false,
+                browser = browserRef,
+                error = IllegalStateException(
+                    "Could not connect to ${component.packageName}. Open the app once and ensure Android Auto browsing is allowed."
+                )
+            )
         }
     }
 
     private suspend fun loadChildrenSuspend(
         browser: MediaBrowserCompat,
-        parentId: String
+        parentId: String,
+        timeoutMs: Long = LOAD_TIMEOUT_MS
     ): Result<List<BrowseMediaItem>> {
-        return withTimeoutOrNull(LOAD_TIMEOUT_MS) {
+        return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val callback = object : MediaBrowserCompat.SubscriptionCallback() {
                     override fun onChildrenLoaded(
                         parentId: String,
                         children: MutableList<MediaBrowserCompat.MediaItem>
                     ) {
-                        browser.unsubscribe(parentId, this)
+                        runCatching { browser.unsubscribe(parentId, this) }
                         val mapped = children.mapNotNull { item ->
                             val id = item.mediaId ?: return@mapNotNull null
                             val desc = item.description
@@ -709,7 +847,7 @@ class MediaBrowserRepository(private val context: Context) {
                     }
 
                     override fun onError(parentId: String) {
-                        browser.unsubscribe(parentId, this)
+                        runCatching { browser.unsubscribe(parentId, this) }
                         if (cont.isActive) {
                             cont.resume(Result.failure(IllegalStateException("App declined browse request for $parentId")))
                         }

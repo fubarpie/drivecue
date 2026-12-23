@@ -1,7 +1,9 @@
 package com.example.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -14,6 +16,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
 import com.example.data.model.DriveCueSettings
 import com.example.data.model.TtsEngineInfo
 import kotlinx.coroutines.Dispatchers
@@ -43,20 +46,25 @@ class VoiceTtsManager(private val context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var isSessionAudioHeld = false
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val audioManager: AudioManager? = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     suspend fun getInstalledTtsEngines(): List<TtsEngineInfo> = withContext(Dispatchers.Main) {
         withTimeoutOrNull(4000L) {
             suspendCancellableCoroutine { cont ->
                 var probe: TextToSpeech? = null
-                probe = TextToSpeech(context.applicationContext) { _ ->
-                    val engines = runCatching {
-                        probe?.engines?.map {
-                            TtsEngineInfo(packageName = it.name, label = it.label.ifBlank { it.name })
-                        }.orEmpty()
-                    }.getOrDefault(emptyList())
-                    runCatching { probe?.shutdown() }
-                    if (cont.isActive) cont.resume(engines.sortedBy { it.label.lowercase() })
+                try {
+                    probe = TextToSpeech(context.applicationContext) { _ ->
+                        val engines = runCatching {
+                            probe?.engines?.map {
+                                TtsEngineInfo(packageName = it.name, label = it.label.ifBlank { it.name })
+                            }.orEmpty()
+                        }.getOrDefault(emptyList())
+                        runCatching { probe?.shutdown() }
+                        if (cont.isActive) cont.resume(engines.sortedBy { it.label.lowercase() })
+                    }
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(emptyList())
+                    return@suspendCancellableCoroutine
                 }
                 cont.invokeOnCancellation { runCatching { probe?.shutdown() } }
             }
@@ -71,7 +79,7 @@ class VoiceTtsManager(private val context: Context) {
     fun beginSessionAudioHold(enabled: Boolean = true) {
         if (!enabled) return
         if (!isSessionAudioHeld) {
-            val wasActive = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+            val wasActive = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
             requestExclusiveTransientAudioFocus()
             if (wasActive) {
                 dispatchMediaPauseKey()
@@ -104,19 +112,31 @@ class VoiceTtsManager(private val context: Context) {
                     isTtsReady = ready
                     activeEnginePackage = enginePackage
                     if (ready) {
-                        val attributes = AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                        tts?.setAudioAttributes(attributes)
+                        runCatching {
+                            val attributes = AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                            tts?.setAudioAttributes(attributes)
+                        }
                         runCatching { tts?.language = Locale.getDefault() }
                     }
                     if (cont.isActive) cont.resume(ready)
                 }
-                tts = if (enginePackage.isNotBlank()) {
-                    TextToSpeech(context.applicationContext, listener, enginePackage)
-                } else {
-                    TextToSpeech(context.applicationContext, listener)
+                try {
+                    tts = if (enginePackage.isNotBlank()) {
+                        runCatching {
+                            TextToSpeech(context.applicationContext, listener, enginePackage)
+                        }.getOrElse {
+                            TextToSpeech(context.applicationContext, listener)
+                        }
+                    } else {
+                        TextToSpeech(context.applicationContext, listener)
+                    }
+                } catch (_: Exception) {
+                    isTtsReady = false
+                    if (cont.isActive) cont.resume(false)
+                    return@suspendCancellableCoroutine
                 }
                 cont.invokeOnCancellation {
                     if (!isTtsReady) runCatching { tts?.shutdown() }
@@ -132,7 +152,7 @@ class VoiceTtsManager(private val context: Context) {
         if (!ready || tts == null) return false
 
         val acquiredLocally = if (settings.duckAudioDuringSpeech && !isSessionAudioHeld) {
-            val wasActive = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+            val wasActive = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
             requestExclusiveTransientAudioFocus()
             if (wasActive) dispatchMediaPauseKey()
             true
@@ -143,34 +163,38 @@ class VoiceTtsManager(private val context: Context) {
         return try {
             withContext(Dispatchers.Main) {
                 val engine = tts ?: return@withContext false
-                engine.setSpeechRate(settings.ttsSpeechRate)
-                engine.setPitch(settings.ttsPitch)
+                runCatching { engine.setSpeechRate(settings.ttsSpeechRate) }
+                runCatching { engine.setPitch(settings.ttsPitch) }
 
                 val utteranceId = "drivecue_${UUID.randomUUID()}"
                 withTimeoutOrNull(25_000L) {
                     suspendCancellableCoroutine { cont ->
-                        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                            override fun onStart(id: String?) {}
-                            override fun onDone(id: String?) {
-                                if (id == utteranceId && cont.isActive) cont.resume(true)
-                            }
+                        runCatching {
+                            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(id: String?) {}
+                                override fun onDone(id: String?) {
+                                    if (id == utteranceId && cont.isActive) cont.resume(true)
+                                }
 
-                            @Deprecated("Deprecated in Java")
-                            override fun onError(id: String?) {
-                                if (id == utteranceId && cont.isActive) cont.resume(false)
-                            }
+                                @Deprecated("Deprecated in Java")
+                                override fun onError(id: String?) {
+                                    if (id == utteranceId && cont.isActive) cont.resume(false)
+                                }
 
-                            override fun onError(id: String?, errorCode: Int) {
-                                if (id == utteranceId && cont.isActive) cont.resume(false)
-                            }
-                        })
+                                override fun onError(id: String?, errorCode: Int) {
+                                    if (id == utteranceId && cont.isActive) cont.resume(false)
+                                }
+                            })
+                        }
                         cont.invokeOnCancellation {
                             runCatching { engine.stop() }
                         }
                         val params = Bundle().apply {
                             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
                         }
-                        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                        val result = runCatching {
+                            engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                        }.getOrDefault(TextToSpeech.ERROR)
                         if (result != TextToSpeech.SUCCESS && cont.isActive) {
                             cont.resume(false)
                         }
@@ -184,11 +208,16 @@ class VoiceTtsManager(private val context: Context) {
         }
     }
 
-    private fun playListenChime() {
-        runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 38)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
-            tone.release()
+    private suspend fun playListenChime() {
+        val tone = runCatching {
+            ToneGenerator(AudioManager.STREAM_MUSIC, 38)
+        }.getOrNull() ?: return
+        try {
+            runCatching { tone.startTone(ToneGenerator.TONE_PROP_BEEP, 95) }
+            // Keep ToneGenerator alive for the duration of the beep to avoid native teardown races
+            delay(130L)
+        } finally {
+            runCatching { tone.release() }
         }
     }
 
@@ -197,7 +226,21 @@ class VoiceTtsManager(private val context: Context) {
         playCue: Boolean = true,
         onPartial: (String) -> Unit = {}
     ): ListenResult = withContext(Dispatchers.Main) {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPermission) {
+            return@withContext ListenResult.Error(
+                message = "Microphone permission needed. Allow Microphone in Setup or tap a button.",
+                isUnavailable = true
+            )
+        }
+
+        val recognitionAvailable = runCatching {
+            SpeechRecognizer.isRecognitionAvailable(context)
+        }.getOrDefault(false)
+        if (!recognitionAvailable) {
             return@withContext ListenResult.Error(
                 message = "No speech recognizer available on this device. Use the cockpit buttons.",
                 isUnavailable = true
@@ -210,12 +253,24 @@ class VoiceTtsManager(private val context: Context) {
         delay(280L)
         if (playCue) {
             playListenChime()
-            delay(130L)
+            delay(40L)
         }
 
         val result = withTimeoutOrNull((settings.listenTimeoutSeconds + 2) * 1000L) {
             suspendCancellableCoroutine { cont ->
-                val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+                val recognizer = try {
+                    SpeechRecognizer.createSpeechRecognizer(context)
+                } catch (_: Exception) {
+                    if (cont.isActive) {
+                        cont.resume(
+                            ListenResult.Error(
+                                message = "Voice input unavailable right now. Use the cockpit buttons.",
+                                isUnavailable = true
+                            )
+                        )
+                    }
+                    return@suspendCancellableCoroutine
+                }
                 speechRecognizer = recognizer
 
                 recognizer.setRecognitionListener(object : RecognitionListener {
@@ -332,24 +387,27 @@ class VoiceTtsManager(private val context: Context) {
     }
 
     private fun requestExclusiveTransientAudioFocus() {
+        val manager = audioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // Abandon any prior request first so the OS re-notifies active players cleanly.
-            audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setWillPauseWhenDucked(true)
-                .build()
-            audioFocusRequest = req
-            runCatching { audioManager.requestAudioFocus(req) }
+            runCatching {
+                // Abandon any prior request first so the OS re-notifies active players cleanly.
+                audioFocusRequest?.let { manager.abandonAudioFocusRequest(it) }
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setWillPauseWhenDucked(true)
+                    .build()
+                audioFocusRequest = req
+                manager.requestAudioFocus(req)
+            }
         } else {
             @Suppress("DEPRECATION")
             runCatching {
-                audioManager.requestAudioFocus(
+                manager.requestAudioFocus(
                     null,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
@@ -359,21 +417,23 @@ class VoiceTtsManager(private val context: Context) {
     }
 
     private fun dispatchMediaPauseKey() {
+        val manager = audioManager ?: return
         runCatching {
             val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)
             val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)
-            audioManager.dispatchMediaKeyEvent(down)
-            audioManager.dispatchMediaKeyEvent(up)
+            manager.dispatchMediaKeyEvent(down)
+            manager.dispatchMediaKeyEvent(up)
         }
     }
 
     private fun abandonAudioFocus() {
+        val manager = audioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+            audioFocusRequest?.let { runCatching { manager.abandonAudioFocusRequest(it) } }
             audioFocusRequest = null
         } else {
             @Suppress("DEPRECATION")
-            runCatching { audioManager.abandonAudioFocus(null) }
+            runCatching { manager.abandonAudioFocus(null) }
         }
     }
 }
