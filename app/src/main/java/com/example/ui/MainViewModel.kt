@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.DriveCueApp
 import com.example.data.local.DriveLogEntity
+import com.example.data.model.ActivePlaybackState
 import com.example.data.model.BrowseMediaItem
 import com.example.data.model.CategorySlotConfig
 import com.example.data.model.DiscoveredMediaApp
@@ -40,6 +41,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = app.preferencesRepository
     private val mediaRepo = app.mediaBrowserRepository
     private val btRepo = app.bluetoothDeviceRepository
+    private val playbackController = app.mediaPlaybackController
     private val driveLogDao = app.database.driveLogDao()
     val sessionController = app.driveSessionController
 
@@ -47,6 +49,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DriveCueSettings())
 
     val sessionState: StateFlow<DriveSessionState> = sessionController.state
+
+    val playbackState: StateFlow<ActivePlaybackState> = playbackController.playbackState
 
     val recentLogs: StateFlow<List<DriveLogEntity>> = driveLogDao.observeRecentLogs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -167,6 +171,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setForceDarkCockpit(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setForceDarkCockpit(enabled)
+    }
+
+    fun setUseDynamicColor(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setUseDynamicColor(enabled)
+    }
+
+    fun setShowTestingTools(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setShowTestingTools(enabled)
+    }
+
+    fun setOpenMediaAppAfterChoice(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setOpenMediaAppAfterChoice(enabled)
     }
 
     fun assignAppToCategory(category: MediaCategory, appInfo: DiscoveredMediaApp) {
@@ -300,6 +316,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectPodcastMode(mode: PodcastBrowseMode) = sessionController.selectPodcastMode(mode)
 
     fun testVoiceGreeting() = sessionController.testVoiceGreeting()
+
+    fun togglePlayPause() = playbackController.togglePlayPause()
+
+    fun skipNext() = playbackController.skipNext()
+
+    fun skipPrevious() = playbackController.skipPrevious()
+
+    fun seekBy(deltaMs: Long) = playbackController.seekBy(deltaMs)
+
+    fun stopAndDismissPlayer() = playbackController.stopAndDisconnect()
+
+    fun openActiveMediaApp() {
+        val opened = playbackController.openActiveApp()
+        if (!opened) {
+            _statusBannerMessage.value = "Couldn't open the media app."
+        }
+    }
+
+    fun openMediaApp(packageName: String) {
+        val opened = playbackController.openMediaApp(packageName)
+        if (!opened) {
+            _statusBannerMessage.value = "Couldn't open the selected app."
+        }
+    }
 
     fun clearDriveLogs() = viewModelScope.launch { driveLogDao.clearAll() }
 

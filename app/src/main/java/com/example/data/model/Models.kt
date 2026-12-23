@@ -114,7 +114,10 @@ data class DriveCueSettings(
     val duckAudioDuringSpeech: Boolean = true,
     val maxSpokenItems: Int = 4,
     val listenTimeoutSeconds: Int = 8,
-    val forceDarkCockpit: Boolean = true,
+    val forceDarkCockpit: Boolean = false,
+    val useDynamicColor: Boolean = true,
+    val showTestingTools: Boolean = false,
+    val openMediaAppAfterChoice: Boolean = false,
     val preferOfflineSpeech: Boolean = true,
     val musicSlot: CategorySlotConfig = CategorySlotConfig(
         category = MediaCategory.MUSIC,
@@ -183,10 +186,28 @@ data class DriveSessionState(
     val statusDetail: String = "",
     val selectedCategory: MediaCategory? = null,
     val activeAppName: String? = null,
+    val activeAppPackage: String? = null,
     val currentFolderTitle: String? = null,
     val currentOptions: List<BrowseMediaItem> = emptyList(),
     val pageIndex: Int = 0,
     val hasMoreOptions: Boolean = false,
     val errorMessage: String? = null,
     val launchedItemTitle: String? = null
+)
+
+/**
+ * Live state mirrored from the selected external media app's MediaSession for in-app controls.
+ */
+data class ActivePlaybackState(
+    val isConnected: Boolean = false,
+    val packageName: String = "",
+    val serviceClassName: String = "",
+    val appLabel: String = "",
+    val category: MediaCategory = MediaCategory.MUSIC,
+    val title: String = "",
+    val subtitle: String = "",
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
 )

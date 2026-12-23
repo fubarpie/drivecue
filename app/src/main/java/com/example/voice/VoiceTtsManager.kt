@@ -12,6 +12,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import com.example.data.model.DriveCueSettings
 import com.example.data.model.TtsEngineInfo
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ class VoiceTtsManager(private val context: Context) {
     private var isTtsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var isSessionAudioHeld = false
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     suspend fun getInstalledTtsEngines(): List<TtsEngineInfo> = withContext(Dispatchers.Main) {
@@ -57,6 +59,32 @@ class VoiceTtsManager(private val context: Context) {
                 cont.invokeOnCancellation { runCatching { probe?.shutdown() } }
             }
         }.orEmpty()
+    }
+
+    /**
+     * Requests exclusive transient audio focus and pauses any currently active media player
+     * for the duration of the voice selection process, so background music or podcasts stay
+     * silent while DriveCue speaks, listens, and waits for a choice.
+     */
+    fun beginSessionAudioHold(enabled: Boolean = true) {
+        if (!enabled) return
+        if (!isSessionAudioHeld) {
+            val wasActive = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+            requestExclusiveTransientAudioFocus()
+            if (wasActive) {
+                dispatchMediaPauseKey()
+            }
+            isSessionAudioHeld = true
+        }
+    }
+
+    /**
+     * Releases the session-wide audio focus hold right before the user's chosen media app starts
+     * playing (or when the selection session is cancelled).
+     */
+    fun releaseSessionAudioHold() {
+        isSessionAudioHeld = false
+        abandonAudioFocus()
     }
 
     private suspend fun ensureTts(enginePackage: String): Boolean = withContext(Dispatchers.Main) {
@@ -101,8 +129,13 @@ class VoiceTtsManager(private val context: Context) {
         val ready = ensureTts(settings.ttsEnginePackage)
         if (!ready || tts == null) return false
 
-        if (settings.duckAudioDuringSpeech) {
-            requestTransientAudioFocus()
+        val acquiredLocally = if (settings.duckAudioDuringSpeech && !isSessionAudioHeld) {
+            val wasActive = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+            requestExclusiveTransientAudioFocus()
+            if (wasActive) dispatchMediaPauseKey()
+            true
+        } else {
+            false
         }
 
         return try {
@@ -143,7 +176,7 @@ class VoiceTtsManager(private val context: Context) {
                 } ?: false
             }
         } finally {
-            if (settings.duckAudioDuringSpeech) {
+            if (acquiredLocally && !isSessionAudioHeld) {
                 abandonAudioFocus()
             }
         }
@@ -260,7 +293,7 @@ class VoiceTtsManager(private val context: Context) {
     fun stopAll() {
         runCatching { tts?.stop() }
         stopListening()
-        abandonAudioFocus()
+        releaseSessionAudioHold()
     }
 
     fun stopListening() {
@@ -278,15 +311,18 @@ class VoiceTtsManager(private val context: Context) {
         isTtsReady = false
     }
 
-    private fun requestTransientAudioFocus() {
+    private fun requestExclusiveTransientAudioFocus() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            // Abandon any prior request first so the OS re-notifies active players cleanly.
+            audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                .setWillPauseWhenDucked(true)
                 .build()
             audioFocusRequest = req
             runCatching { audioManager.requestAudioFocus(req) }
@@ -296,9 +332,18 @@ class VoiceTtsManager(private val context: Context) {
                 audioManager.requestAudioFocus(
                     null,
                     AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
                 )
             }
+        }
+    }
+
+    private fun dispatchMediaPauseKey() {
+        runCatching {
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            audioManager.dispatchMediaKeyEvent(down)
+            audioManager.dispatchMediaKeyEvent(up)
         }
     }
 

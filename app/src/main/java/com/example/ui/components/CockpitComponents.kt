@@ -18,12 +18,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Forward30
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -37,25 +58,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.ActivePlaybackState
 import com.example.data.model.DialoguePhase
 import com.example.data.model.MediaCategory
-import com.example.ui.theme.AmberSignal
 import com.example.ui.theme.EmeraldReady
-import com.example.ui.theme.IndigoBook
-import com.example.ui.theme.TealWave
 import kotlin.math.PI
 import kotlin.math.sin
 
+@Composable
 fun MediaCategory.accentColor(): Color = when (this) {
-    MediaCategory.MUSIC -> AmberSignal
-    MediaCategory.PODCASTS -> TealWave
-    MediaCategory.AUDIOBOOKS -> IndigoBook
+    MediaCategory.MUSIC -> MaterialTheme.colorScheme.primary
+    MediaCategory.PODCASTS -> MaterialTheme.colorScheme.secondary
+    MediaCategory.AUDIOBOOKS -> MaterialTheme.colorScheme.tertiary
 }
 
 fun MediaCategory.icon(): ImageVector = when (this) {
@@ -206,6 +227,7 @@ fun AnimatedVoiceOrb(
         else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
     }
 
+    val surfaceDiscColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val cd = stringResource(R.string.cd_waveform)
     Box(
         modifier = modifier
@@ -254,9 +276,9 @@ fun AnimatedVoiceOrb(
                 )
             }
 
-            // Inner dark cockpit disc
+            // Inner Material You surface disc
             drawCircle(
-                color = Color(0xFF141922),
+                color = surfaceDiscColor,
                 radius = baseRadius,
                 center = center
             )
@@ -292,6 +314,219 @@ fun AnimatedVoiceOrb(
                     topLeft = Offset(x, y),
                     size = Size(barWidth, barHeight),
                     cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Full-width playback controls card shown on the Drive screen after the user selects media.
+ */
+@Composable
+fun NowPlayingControlsCard(
+    playback: ActivePlaybackState,
+    onTogglePlayPause: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onSkipNext: () -> Unit,
+    onSeekBack: () -> Unit,
+    onSeekForward: () -> Unit,
+    onOpenApp: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = playback.category.accentColor()
+    val isMusic = playback.category == MediaCategory.MUSIC
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(24.dp)),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CategoryIconBadge(category = playback.category, size = 48.dp, iconSize = 24.dp)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = playback.title.ifBlank { playback.appLabel },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = playback.subtitle.ifBlank { playback.appLabel },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                StatusPill(
+                    label = when {
+                        playback.isBuffering -> "Loading"
+                        playback.isPlaying -> "Playing"
+                        else -> "Paused"
+                    },
+                    dotColor = if (playback.isPlaying) EmeraldReady else MaterialTheme.colorScheme.primary
+                )
+            }
+
+            // Transport Controls (skip tracks for music, -10s/+30s for podcasts & audiobooks)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                IconButton(
+                    onClick = if (isMusic) onSkipPrevious else onSeekBack,
+                    modifier = Modifier.testTag("player_prev_button")
+                ) {
+                    Icon(
+                        imageVector = if (isMusic) Icons.Rounded.SkipPrevious else Icons.Rounded.Replay10,
+                        contentDescription = if (isMusic) "Previous track" else "Rewind 10 seconds",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+
+                FilledIconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier
+                        .size(64.dp)
+                        .testTag("player_play_pause_button"),
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = accent,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playback.isPlaying) "Pause" else "Play",
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = if (isMusic) onSkipNext else onSeekForward,
+                    modifier = Modifier.testTag("player_next_button")
+                ) {
+                    Icon(
+                        imageVector = if (isMusic) Icons.Rounded.SkipNext else Icons.Rounded.Forward30,
+                        contentDescription = if (isMusic) "Next track" else "Forward 30 seconds",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onOpenApp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("player_open_app_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.size(8.dp))
+                Text("Open ${playback.appLabel.ifBlank { "Media App" }}")
+            }
+        }
+    }
+}
+
+/**
+ * Compact Now Playing mini-player docked above the navigation bar on main screens.
+ */
+@Composable
+fun NowPlayingMiniBar(
+    playback: ActivePlaybackState,
+    onTogglePlayPause: () -> Unit,
+    onSkipNext: () -> Unit,
+    onOpenApp: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
+            .clickable(onClick = onOpenApp)
+            .testTag("mini_player_bar"),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CategoryIconBadge(category = playback.category, size = 40.dp, iconSize = 20.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = playback.title.ifBlank { playback.appLabel },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = playback.appLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onTogglePlayPause,
+                modifier = Modifier.testTag("mini_player_play_pause")
+            ) {
+                Icon(
+                    imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (playback.isPlaying) "Pause" else "Play",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(
+                onClick = onSkipNext,
+                modifier = Modifier.testTag("mini_player_next")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipNext,
+                    contentDescription = "Skip next",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("mini_player_dismiss")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss player controls",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }

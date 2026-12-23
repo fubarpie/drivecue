@@ -115,13 +115,13 @@ fun CockpitHomeScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Hands-free Bluetooth media launcher",
+                            text = "Hands-free audio for your drive",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     StatusPill(
-                        label = stringResource(R.string.hero_idle_badge),
+                        label = if (settings.autoTriggerEnabled) "Ready" else "Paused",
                         dotColor = if (settings.autoTriggerEnabled) EmeraldReady else MaterialTheme.colorScheme.outline
                     )
                 }
@@ -221,9 +221,13 @@ fun CockpitHomeScreen(
                                     color = Color(0xFFF8FAFC)
                                 )
                                 Text(
-                                    text = "Delay ${settings.connectDelaySeconds}s · Cooldown ${settings.cooldownMinutes}m · Local TTS",
+                                    text = if (settings.showTestingTools) {
+                                        "Delay ${settings.connectDelaySeconds}s · Cooldown ${settings.cooldownMinutes}m · Local TTS"
+                                    } else {
+                                        "${settings.musicSlot.appLabel} · ${settings.podcastSlot.appLabel} · ${settings.audiobookSlot.appLabel}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFF94A3B8)
+                                    color = Color(0xFFCBD5E1)
                                 )
                             }
 
@@ -235,9 +239,9 @@ fun CockpitHomeScreen(
                                     onClick = { onStartDrivePrompt(false) },
                                     modifier = Modifier
                                         .weight(1.35f)
-                                        .height(50.dp)
+                                        .height(52.dp)
                                         .testTag("start_drive_button"),
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = RoundedCornerShape(16.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.primary,
                                         contentColor = MaterialTheme.colorScheme.onPrimary
@@ -255,29 +259,31 @@ fun CockpitHomeScreen(
                                         maxLines = 1
                                     )
                                 }
-                                OutlinedButton(
-                                    onClick = onTestVoice,
-                                    modifier = Modifier
-                                        .weight(0.9f)
-                                        .height(50.dp)
-                                        .testTag("test_voice_button"),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = Color(0xFFF8FAFC),
-                                        containerColor = Color(0x6612161C)
-                                    )
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.RecordVoiceOver,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.size(6.dp))
-                                    Text(
-                                        text = stringResource(R.string.test_voice_greeting),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1
-                                    )
+                                if (settings.showTestingTools) {
+                                    OutlinedButton(
+                                        onClick = onTestVoice,
+                                        modifier = Modifier
+                                            .weight(0.9f)
+                                            .height(52.dp)
+                                            .testTag("test_voice_button"),
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = Color(0xFFF8FAFC),
+                                            containerColor = Color(0x6612161C)
+                                        )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.RecordVoiceOver,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.size(6.dp))
+                                        Text(
+                                            text = stringResource(R.string.test_voice_greeting),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -428,59 +434,62 @@ fun CockpitHomeScreen(
                 }
             }
 
-            // Explicit Dialogue Test Mode entry for rehearsing TTS flow without installed apps
-            item {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .border(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant,
-                            RoundedCornerShape(18.dp)
-                        )
-                        .clickable { onStartDrivePrompt(true) }
-                        .testTag("preview_dialogue_button"),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Preview Voice Dialogue Flow",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+            // Testing Dialogue Flow card (hidden unless enabled in Setup)
+            if (settings.showTestingTools) {
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant,
+                                RoundedCornerShape(18.dp)
                             )
-                            Text(
-                                text = "Rehearse your selected TTS voice & choices in Test Mode",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            .clickable { onStartDrivePrompt(true) }
+                            .testTag("preview_dialogue_button"),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Preview Voice Dialogue Flow",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Rehearse your selected TTS voice & choices in Test Mode",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
 
             // Recent Drive History (persisted in Room)
+            val visibleLogs = if (settings.showTestingTools) recentLogs else recentLogs.filterNot { it.isTestMode }
             item {
                 SectionHeader(
                     title = "Recent Drives",
-                    subtitle = "Stored locally on device",
-                    trailing = if (recentLogs.isNotEmpty()) {
+                    subtitle = "Your latest picks",
+                    trailing = if (visibleLogs.isNotEmpty()) {
                         {
                             TextButton(onClick = onClearLogs) {
                                 Text("Clear")
@@ -490,7 +499,7 @@ fun CockpitHomeScreen(
                 )
             }
 
-            if (recentLogs.isEmpty()) {
+            if (visibleLogs.isEmpty()) {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -525,7 +534,7 @@ fun CockpitHomeScreen(
                     }
                 }
             } else {
-                items(recentLogs.take(6), key = { it.id }) { log ->
+                items(visibleLogs.take(6), key = { it.id }) { log ->
                     val timeStr = remember(log.timestampMs) {
                         SimpleDateFormat("MMM d · h:mm a", Locale.getDefault()).format(Date(log.timestampMs))
                     }

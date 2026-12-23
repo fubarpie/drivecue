@@ -29,11 +29,14 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -89,8 +92,12 @@ fun SetupSettingsScreen(
     onSetDuckAudio: (Boolean) -> Unit,
     onSetMaxItems: (Int) -> Unit,
     onSetPreferOffline: (Boolean) -> Unit,
+    onSetOpenMediaAppAfterChoice: (Boolean) -> Unit,
+    onSetUseDynamicColor: (Boolean) -> Unit,
     onSetForceDarkCockpit: (Boolean) -> Unit,
+    onSetShowTestingTools: (Boolean) -> Unit,
     onTestVoice: () -> Unit,
+    onPreviewDialogueFlow: () -> Unit,
     onOpenTtsSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -461,10 +468,17 @@ fun SetupSettingsScreen(
                         }
 
                         ToggleRow(
-                            title = "Duck background audio",
-                            subtitle = "Lower active music while DriveCue speaks",
+                            title = "Pause active media during selection",
+                            subtitle = "Silence music or podcasts until you pick your next listen",
                             checked = settings.duckAudioDuringSpeech,
                             onCheckedChange = onSetDuckAudio
+                        )
+
+                        ToggleRow(
+                            title = "Open media app after selection",
+                            subtitle = "Switch straight to Plexamp, AntennaPod, or Absorb when playback starts",
+                            checked = settings.openMediaAppAfterChoice,
+                            onCheckedChange = onSetOpenMediaAppAfterChoice
                         )
 
                         ToggleRow(
@@ -474,39 +488,90 @@ fun SetupSettingsScreen(
                             onCheckedChange = onSetPreferOffline
                         )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        OutlinedButton(
+                            onClick = onOpenTtsSettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp)
                         ) {
-                            Button(
-                                onClick = onTestVoice,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("settings_test_tts_button"),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("Test Voice")
-                            }
-                            OutlinedButton(
-                                onClick = onOpenTtsSettings,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("System TTS")
-                            }
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("System TTS Settings")
                         }
                     }
                 }
             }
 
-            // Battery & Appearance
+            // Appearance (Material You & Dark Mode)
+            item {
+                SectionHeader(
+                    title = "Appearance",
+                    subtitle = "Match your phone's Material You wallpaper colors"
+                )
+            }
+
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp)),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.Palette, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Material You colors", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        "Adapt accents and surfaces to your wallpaper palette"
+                                    } else {
+                                        "Uses curated DriveCue palette on Android 11 and below"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.useDynamicColor,
+                                onCheckedChange = onSetUseDynamicColor,
+                                modifier = Modifier.testTag("toggle_dynamic_color")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.DarkMode, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Always dark cockpit", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Force dark mode for low-glare night driving",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.forceDarkCockpit,
+                                onCheckedChange = onSetForceDarkCockpit,
+                                modifier = Modifier.testTag("toggle_dark_cockpit")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Battery & Testing Tools
             item {
                 Card(
                     modifier = Modifier
@@ -529,9 +594,9 @@ fun SetupSettingsScreen(
                                 tint = EmeraldReady
                             )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Minimal Battery Architecture", style = MaterialTheme.typography.titleSmall)
+                                Text("Minimal Battery Use", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "DriveCue sleeps completely until Android fires a Bluetooth connect event — no background polling loop or cloud service.",
+                                    "Sleeps completely until Android fires a Bluetooth connect event.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -551,19 +616,52 @@ fun SetupSettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(Icons.Rounded.DarkMode, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Rounded.Science, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Always Midnight Cockpit", style = MaterialTheme.typography.titleSmall)
+                                Text("Testing tools", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "Keep OLED dark mode on for low-glare driving",
+                                    "Show voice preview, dialogue test mode, and diagnostics",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Switch(
-                                checked = settings.forceDarkCockpit,
-                                onCheckedChange = onSetForceDarkCockpit
+                                checked = settings.showTestingTools,
+                                onCheckedChange = onSetShowTestingTools,
+                                modifier = Modifier.testTag("toggle_testing_tools")
                             )
+                        }
+
+                        if (settings.showTestingTools) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = onTestVoice,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("settings_test_tts_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Test Voice", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onPreviewDialogueFlow,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("settings_preview_dialogue_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Dialogue Test", maxLines = 1)
+                                }
+                            }
                         }
                     }
                 }

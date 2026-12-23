@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.ActivePlaybackState
 import com.example.data.model.BrowseMediaItem
 import com.example.data.model.DialoguePhase
 import com.example.data.model.DriveCueSettings
@@ -64,6 +65,7 @@ import com.example.data.model.MediaCategory
 import com.example.media.PodcastBrowseMode
 import com.example.ui.components.AnimatedVoiceOrb
 import com.example.ui.components.CategoryIconBadge
+import com.example.ui.components.NowPlayingControlsCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.accentColor
 import com.example.ui.theme.EmeraldReady
@@ -72,6 +74,7 @@ import com.example.ui.theme.EmeraldReady
 fun DriveSessionScreen(
     state: DriveSessionState,
     settings: DriveCueSettings,
+    playback: ActivePlaybackState,
     onStartSession: (testMode: Boolean) -> Unit,
     onToggleTestMode: (Boolean) -> Unit,
     onSelectCategory: (MediaCategory) -> Unit,
@@ -83,6 +86,12 @@ fun DriveSessionScreen(
     onGoBackToCategories: () -> Unit,
     onCancelAndClose: () -> Unit,
     onOpenAppsTab: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onSkipNext: () -> Unit,
+    onSeekBack: () -> Unit,
+    onSeekForward: () -> Unit,
+    onOpenMediaApp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     BackHandler { onCancelAndClose() }
@@ -139,24 +148,28 @@ fun DriveSessionScreen(
                 label = phaseLabel,
                 dotColor = phaseColor
             )
-            FilterChip(
-                selected = state.isTestDialogueMode,
-                onClick = { onToggleTestMode(!state.isTestDialogueMode) },
-                label = {
-                    Text(
-                        text = "Test",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Science,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                },
-                modifier = Modifier.testTag("toggle_test_mode_chip")
-            )
+            if (settings.showTestingTools) {
+                FilterChip(
+                    selected = state.isTestDialogueMode,
+                    onClick = { onToggleTestMode(!state.isTestDialogueMode) },
+                    label = {
+                        Text(
+                            text = "Test",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Science,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("toggle_test_mode_chip")
+                )
+            } else {
+                Spacer(Modifier.size(48.dp))
+            }
         }
 
         // Scrollable driver-safe main stage
@@ -169,7 +182,7 @@ fun DriveSessionScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (state.isTestDialogueMode) {
+            if (settings.showTestingTools && state.isTestDialogueMode) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -336,39 +349,64 @@ fun DriveSessionScreen(
                 }
 
                 DialoguePhase.DONE -> {
-                    item {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = EmeraldReady.copy(alpha = 0.12f)
+                    if (playback.isConnected && !state.isTestDialogueMode) {
+                        item {
+                            NowPlayingControlsCard(
+                                playback = playback,
+                                onTogglePlayPause = onTogglePlayPause,
+                                onSkipPrevious = onSkipPrevious,
+                                onSkipNext = onSkipNext,
+                                onSeekBack = onSeekBack,
+                                onSeekForward = onSeekForward,
+                                onOpenApp = onOpenMediaApp
                             )
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                        }
+                        item {
+                            OutlinedButton(
+                                onClick = { onStartSession(false) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp),
+                                shape = RoundedCornerShape(14.dp)
                             ) {
-                                Text(
-                                    text = state.launchedItemTitle ?: "Playback Started",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = EmeraldReady,
-                                    textAlign = TextAlign.Center
+                                Text("Choose Something Else")
+                            }
+                        }
+                    } else {
+                        item {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                                 )
-                                Text(
-                                    text = state.activeAppName ?: "",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Button(
-                                    onClick = { onStartSession(state.isTestDialogueMode) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(52.dp),
-                                    shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    Text("Choose Something Else")
+                                    Text(
+                                        text = state.launchedItemTitle ?: "Playback Started",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Text(
+                                        text = state.activeAppName ?: "",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Button(
+                                        onClick = { onStartSession(state.isTestDialogueMode) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(52.dp),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Text("Choose Something Else")
+                                    }
                                 }
                             }
                         }
@@ -415,13 +453,16 @@ fun DriveSessionScreen(
                                         Text("Apps Setup")
                                     }
                                     Button(
-                                        onClick = { onStartSession(true) },
+                                        onClick = {
+                                            if (settings.showTestingTools) onStartSession(true)
+                                            else onStartSession(false)
+                                        },
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(50.dp),
                                         shape = RoundedCornerShape(14.dp)
                                     ) {
-                                        Text("Test Voice")
+                                        Text(if (settings.showTestingTools) "Test Voice" else "Try Again")
                                     }
                                 }
                             }

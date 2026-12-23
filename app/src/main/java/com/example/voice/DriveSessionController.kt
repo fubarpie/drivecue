@@ -12,6 +12,7 @@ import com.example.data.model.DriveCueSettings
 import com.example.data.model.DriveSessionState
 import com.example.data.model.MediaCategory
 import com.example.media.MediaBrowserRepository
+import com.example.media.MediaPlaybackController
 import com.example.media.PodcastBrowseMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,16 +27,18 @@ import kotlinx.coroutines.launch
 
 /**
  * Stateful multi-turn voice dialogue controller with:
+ * - Session-scoped exclusive audio focus so existing media pauses throughout selection
  * - Natural, concise driver-friendly TTS phrasing
  * - Custom Bluetooth device alias announcements
  * - Conversational NLU (filler stripping, intent scoring, direct remembered shortcuts)
  * - Smart Plexamp/Absorb playable suggestions ranked with local Room history
- * - Reliable AntennaPod show->episode drill-down & playback confirmation
+ * - Reliable AntennaPod show->episode drill-down, playback confirmation & live transport controls
  */
 class DriveSessionController(
     private val context: Context,
     private val preferencesRepository: PreferencesRepository,
     private val mediaBrowserRepository: MediaBrowserRepository,
+    private val mediaPlaybackController: MediaPlaybackController,
     private val voiceTtsManager: VoiceTtsManager,
     private val driveLogDao: DriveLogDao,
     private val mediaHistoryDao: MediaHistoryDao
@@ -109,6 +112,9 @@ class DriveSessionController(
                 delay(cachedSettings.connectDelaySeconds * 1000L)
             }
 
+            // Pause/silence anything currently playing across the whole selection process
+            voiceTtsManager.beginSessionAudioHold(cachedSettings.duckAudioDuringSpeech)
+
             askCategory(autoListenMic)
         }
     }
@@ -122,6 +128,7 @@ class DriveSessionController(
                 promptText = prompt,
                 selectedCategory = null,
                 activeAppName = null,
+                activeAppPackage = null,
                 currentFolderTitle = null,
                 currentOptions = emptyList(),
                 pageIndex = 0,
@@ -246,6 +253,7 @@ class DriveSessionController(
                 it.copy(
                     selectedCategory = category,
                     activeAppName = slot.appLabel,
+                    activeAppPackage = slot.packageName,
                     phase = DialoguePhase.SPEAKING,
                     promptText = prompt,
                     currentOptions = emptyList(),
@@ -318,6 +326,7 @@ class DriveSessionController(
             it.copy(
                 selectedCategory = category,
                 activeAppName = slot.appLabel,
+                activeAppPackage = slot.packageName,
                 phase = DialoguePhase.BROWSING_APP,
                 statusDetail = if (it.isTestDialogueMode) "Picking options..." else "Checking ${slot.appLabel}...",
                 errorMessage = null
@@ -537,32 +546,70 @@ class DriveSessionController(
             }
         }
 
-        // Play the chosen item and WAIT for playback state confirmation!
+        // Confirm choice while audio is still paused, then release focus so the new app takes over cleanly
         val spokenTitle = VoiceCommandParser.cleanTitleForSpeech(item.title)
         _state.update {
             it.copy(
                 phase = DialoguePhase.STARTING_PLAYBACK,
+                activeAppName = slot.appLabel,
+                activeAppPackage = slot.packageName,
                 statusDetail = if (it.isTestDialogueMode) "Test mode complete" else "Starting $spokenTitle..."
             )
         }
 
-        val playResult = if (_state.value.isTestDialogueMode) {
-            Result.success(Unit)
-        } else {
-            mediaBrowserRepository.playMediaItem(slot.packageName, slot.serviceClassName, item.mediaId)
+        if (_state.value.isTestDialogueMode) {
+            voiceTtsManager.speak("Test mode — would play $spokenTitle.", cachedSettings)
+            voiceTtsManager.releaseSessionAudioHold()
+            driveLogDao.insertLog(
+                DriveLogEntity(
+                    timestampMs = System.currentTimeMillis(),
+                    triggerSource = _state.value.triggerDeviceName ?: "Manual Cockpit",
+                    categoryName = category.displayName,
+                    appLabel = slot.appLabel,
+                    chosenTitle = item.title,
+                    wasSuccessful = true,
+                    isTestMode = true
+                )
+            )
+            _state.update {
+                it.copy(
+                    phase = DialoguePhase.DONE,
+                    promptText = "Test mode — would play $spokenTitle.",
+                    launchedItemTitle = item.title,
+                    errorMessage = null
+                )
+            }
+            return
         }
+
+        // Speak short handoff confirmation before releasing exclusive audio focus
+        voiceTtsManager.speak("Playing $spokenTitle.", cachedSettings)
+        voiceTtsManager.releaseSessionAudioHold()
+
+        val playResult = mediaBrowserRepository.playMediaItem(
+            slot.packageName,
+            slot.serviceClassName,
+            item.mediaId
+        )
 
         val success = playResult.isSuccess
-        val announcement = when {
-            _state.value.isTestDialogueMode -> "Test mode — would play $spokenTitle."
-            success -> "Playing $spokenTitle."
-            else -> "${slot.appLabel} didn't start playback. You can try another option or open the app once."
-        }
-
-        voiceTtsManager.speak(announcement, cachedSettings)
-
-        if (success && !_state.value.isTestDialogueMode) {
+        if (success) {
             rememberSelection(slot.packageName, slot.appLabel, category, item)
+            mediaPlaybackController.attach(
+                packageName = slot.packageName,
+                serviceClassName = slot.serviceClassName,
+                appLabel = slot.appLabel,
+                category = category,
+                initialTitle = item.title
+            )
+            if (cachedSettings.openMediaAppAfterChoice) {
+                mediaPlaybackController.openMediaApp(slot.packageName)
+            }
+        } else {
+            voiceTtsManager.speak(
+                "${slot.appLabel} didn't start playback. You can try another option or open the app once.",
+                cachedSettings
+            )
         }
 
         driveLogDao.insertLog(
@@ -573,14 +620,20 @@ class DriveSessionController(
                 appLabel = slot.appLabel,
                 chosenTitle = item.title,
                 wasSuccessful = success,
-                isTestMode = _state.value.isTestDialogueMode
+                isTestMode = false
             )
         )
+
+        val finalPrompt = if (success) {
+            "Playing $spokenTitle."
+        } else {
+            "${slot.appLabel} didn't start playback. Try another option or open the app once."
+        }
 
         _state.update {
             it.copy(
                 phase = if (success) DialoguePhase.DONE else DialoguePhase.ERROR,
-                promptText = announcement,
+                promptText = finalPrompt,
                 launchedItemTitle = if (success) item.title else null,
                 errorMessage = if (success) null else (playResult.exceptionOrNull()?.message ?: "Could not start playback in ${slot.appLabel}.")
             )
@@ -616,18 +669,45 @@ class DriveSessionController(
             it.copy(
                 selectedCategory = category,
                 activeAppName = slot.appLabel,
+                activeAppPackage = slot.packageName,
                 phase = DialoguePhase.STARTING_PLAYBACK,
                 statusDetail = "Resuming ${slot.appLabel}..."
             )
         }
-        val result = if (_state.value.isTestDialogueMode) {
-            Result.success(Unit)
-        } else {
-            mediaBrowserRepository.resumePlayback(slot.packageName, slot.serviceClassName)
+        if (_state.value.isTestDialogueMode) {
+            voiceTtsManager.speak("Test mode — would resume ${slot.appLabel}.", cachedSettings)
+            voiceTtsManager.releaseSessionAudioHold()
+            _state.update {
+                it.copy(
+                    phase = DialoguePhase.DONE,
+                    promptText = "Test mode — would resume ${slot.appLabel}.",
+                    launchedItemTitle = "Resumed playback",
+                    errorMessage = null
+                )
+            }
+            return
         }
+
+        voiceTtsManager.speak("Resuming ${slot.appLabel}.", cachedSettings)
+        voiceTtsManager.releaseSessionAudioHold()
+
+        val result = mediaBrowserRepository.resumePlayback(slot.packageName, slot.serviceClassName)
         val ok = result.isSuccess
+        if (ok) {
+            mediaPlaybackController.attach(
+                packageName = slot.packageName,
+                serviceClassName = slot.serviceClassName,
+                appLabel = slot.appLabel,
+                category = category,
+                initialTitle = slot.appLabel
+            )
+            if (cachedSettings.openMediaAppAfterChoice) {
+                mediaPlaybackController.openMediaApp(slot.packageName)
+            }
+        } else {
+            voiceTtsManager.speak("Couldn't resume ${slot.appLabel}.", cachedSettings)
+        }
         val msg = if (ok) "Resuming ${slot.appLabel}." else "Couldn't resume ${slot.appLabel}."
-        voiceTtsManager.speak(msg, cachedSettings)
         _state.update {
             it.copy(
                 phase = if (ok) DialoguePhase.DONE else DialoguePhase.ERROR,

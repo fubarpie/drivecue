@@ -338,7 +338,7 @@ fun AppsIntegrationScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (appInfo.supportsMedia3) {
+                                if (settings.showTestingTools && appInfo.supportsMedia3) {
                                     Text(
                                         text = "MEDIA3",
                                         style = MaterialTheme.typography.labelSmall,

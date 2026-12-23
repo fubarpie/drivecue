@@ -5,7 +5,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -31,7 +35,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -46,10 +53,12 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.service.NotificationHelper
 import com.example.ui.MainViewModel
+import com.example.ui.components.NowPlayingMiniBar
 import com.example.ui.screens.AppsIntegrationScreen
 import com.example.ui.screens.CockpitHomeScreen
 import com.example.ui.screens.DriveSessionScreen
 import com.example.ui.screens.SetupSettingsScreen
+import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.DriveCueTheme
 
 private const val ROUTE_COCKPIT = "cockpit"
@@ -84,13 +93,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: MainViewModel = viewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
+            var showSplash by rememberSaveable { mutableStateOf(!autoStart) }
 
-            DriveCueTheme(forceDarkCockpit = settings.forceDarkCockpit) {
-                DriveCueRoot(
-                    viewModel = vm,
-                    autoStartDrive = autoStart,
-                    triggerDeviceName = triggerDevice
-                )
+            DriveCueTheme(
+                forceDarkCockpit = settings.forceDarkCockpit,
+                useDynamicColor = settings.useDynamicColor
+            ) {
+                if (showSplash) {
+                    SplashScreen(onFinished = { showSplash = false })
+                } else {
+                    DriveCueRoot(
+                        viewModel = vm,
+                        autoStartDrive = autoStart,
+                        triggerDeviceName = triggerDevice
+                    )
+                }
             }
         }
     }
@@ -121,6 +138,7 @@ private fun DriveCueRoot(
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val discoveredApps by viewModel.discoveredApps.collectAsStateWithLifecycle()
     val isScanningApps by viewModel.isScanningApps.collectAsStateWithLifecycle()
     val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
@@ -159,6 +177,7 @@ private fun DriveCueRoot(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
         val showChrome = currentRoute != ROUTE_DRIVE
+        val showMiniPlayer = showChrome && playbackState.isConnected
 
         Row(modifier = Modifier.fillMaxSize()) {
             if (useRail && showChrome) {
@@ -188,24 +207,41 @@ private fun DriveCueRoot(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
                 bottomBar = {
-                    if (!useRail && showChrome) {
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
-                            destinations.forEach { dest ->
-                                val selected = currentRoute == dest.route
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { navigateTopLevel(dest.route) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                            contentDescription = stringResource(dest.labelRes)
-                                        )
-                                    },
-                                    label = { Text(stringResource(dest.labelRes)) },
-                                    modifier = Modifier.testTag(dest.testTag)
+                    if (showChrome) {
+                        Column {
+                            AnimatedVisibility(
+                                visible = showMiniPlayer,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                NowPlayingMiniBar(
+                                    playback = playbackState,
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipNext = viewModel::skipNext,
+                                    onOpenApp = viewModel::openActiveMediaApp,
+                                    onDismiss = viewModel::stopAndDismissPlayer
                                 )
+                            }
+                            if (!useRail) {
+                                NavigationBar(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                ) {
+                                    destinations.forEach { dest ->
+                                        val selected = currentRoute == dest.route
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { navigateTopLevel(dest.route) },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                                    contentDescription = stringResource(dest.labelRes)
+                                                )
+                                            },
+                                            label = { Text(stringResource(dest.labelRes)) },
+                                            modifier = Modifier.testTag(dest.testTag)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -242,6 +278,7 @@ private fun DriveCueRoot(
                         DriveSessionScreen(
                             state = sessionState,
                             settings = settings,
+                            playback = playbackState,
                             onStartSession = { testMode ->
                                 viewModel.startDriveSession(testMode = testMode)
                             },
@@ -257,7 +294,16 @@ private fun DriveCueRoot(
                                 viewModel.sessionController.cancelSession()
                                 navigateTopLevel(ROUTE_COCKPIT)
                             },
-                            onOpenAppsTab = { navigateTopLevel(ROUTE_APPS) }
+                            onOpenAppsTab = { navigateTopLevel(ROUTE_APPS) },
+                            onTogglePlayPause = viewModel::togglePlayPause,
+                            onSkipPrevious = viewModel::skipPrevious,
+                            onSkipNext = viewModel::skipNext,
+                            onSeekBack = { viewModel.seekBy(-10_000L) },
+                            onSeekForward = { viewModel.seekBy(30_000L) },
+                            onOpenMediaApp = {
+                                val pkg = playbackState.packageName.ifBlank { sessionState.activeAppPackage.orEmpty() }
+                                if (pkg.isNotBlank()) viewModel.openMediaApp(pkg)
+                            }
                         )
                     }
 
@@ -299,8 +345,15 @@ private fun DriveCueRoot(
                             onSetDuckAudio = viewModel::setDuckAudio,
                             onSetMaxItems = viewModel::setMaxSpokenItems,
                             onSetPreferOffline = viewModel::setPreferOfflineSpeech,
+                            onSetOpenMediaAppAfterChoice = viewModel::setOpenMediaAppAfterChoice,
+                            onSetUseDynamicColor = viewModel::setUseDynamicColor,
                             onSetForceDarkCockpit = viewModel::setForceDarkCockpit,
+                            onSetShowTestingTools = viewModel::setShowTestingTools,
                             onTestVoice = viewModel::testVoiceGreeting,
+                            onPreviewDialogueFlow = {
+                                viewModel.startDriveSession(testMode = true)
+                                navigateTopLevel(ROUTE_DRIVE)
+                            },
                             onOpenTtsSettings = viewModel::openSystemTtsSettings,
                             onOpenBatterySettings = viewModel::openBatteryOptimizationSettings
                         )

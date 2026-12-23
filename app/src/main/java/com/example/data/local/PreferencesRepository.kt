@@ -36,6 +36,9 @@ class PreferencesRepository(private val context: Context) {
         val MAX_ITEMS = intPreferencesKey("max_spoken_items")
         val LISTEN_TIMEOUT = intPreferencesKey("listen_timeout_sec")
         val FORCE_DARK = booleanPreferencesKey("force_dark_cockpit")
+        val USE_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
+        val SHOW_TESTING_TOOLS = booleanPreferencesKey("show_testing_tools")
+        val OPEN_MEDIA_APP = booleanPreferencesKey("open_media_app_after_choice")
         val PREFER_OFFLINE = booleanPreferencesKey("prefer_offline_speech")
         val LAST_TRIGGER_MS = longPreferencesKey("last_trigger_ms")
 
@@ -78,7 +81,10 @@ class PreferencesRepository(private val context: Context) {
             duckAudioDuringSpeech = prefs[Keys.DUCK_AUDIO] ?: true,
             maxSpokenItems = (prefs[Keys.MAX_ITEMS] ?: 4).coerceIn(2, 6),
             listenTimeoutSeconds = (prefs[Keys.LISTEN_TIMEOUT] ?: 8).coerceIn(5, 15),
-            forceDarkCockpit = prefs[Keys.FORCE_DARK] ?: true,
+            forceDarkCockpit = prefs[Keys.FORCE_DARK] ?: false,
+            useDynamicColor = prefs[Keys.USE_DYNAMIC_COLOR] ?: true,
+            showTestingTools = prefs[Keys.SHOW_TESTING_TOOLS] ?: false,
+            openMediaAppAfterChoice = prefs[Keys.OPEN_MEDIA_APP] ?: false,
             preferOfflineSpeech = prefs[Keys.PREFER_OFFLINE] ?: true,
             musicSlot = readSlot(prefs, MediaCategory.MUSIC),
             podcastSlot = readSlot(prefs, MediaCategory.PODCASTS),
@@ -163,7 +169,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setMaxSpokenItems(count: Int) {
-        context.driveCueDataStore.edit { it[Keys.MAX_ITEMS] = count.coerceIn(3, 8) }
+        context.driveCueDataStore.edit { it[Keys.MAX_ITEMS] = count.coerceIn(2, 6) }
     }
 
     suspend fun setPreferOfflineSpeech(enabled: Boolean) {
@@ -172,6 +178,18 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setForceDarkCockpit(enabled: Boolean) {
         context.driveCueDataStore.edit { it[Keys.FORCE_DARK] = enabled }
+    }
+
+    suspend fun setUseDynamicColor(enabled: Boolean) {
+        context.driveCueDataStore.edit { it[Keys.USE_DYNAMIC_COLOR] = enabled }
+    }
+
+    suspend fun setShowTestingTools(enabled: Boolean) {
+        context.driveCueDataStore.edit { it[Keys.SHOW_TESTING_TOOLS] = enabled }
+    }
+
+    suspend fun setOpenMediaAppAfterChoice(enabled: Boolean) {
+        context.driveCueDataStore.edit { it[Keys.OPEN_MEDIA_APP] = enabled }
     }
 
     suspend fun saveCategorySlot(slot: CategorySlotConfig) {
