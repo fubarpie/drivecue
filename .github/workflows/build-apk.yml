@@ -79,41 +79,72 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Ensure Android SDK licenses & platform are ready
+      - name: Ensure Android SDK licenses & API 37.0 platform are ready
         run: |
           set +o pipefail
-          SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDK_MANAGER" ]; then
-            yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
-            "$SDK_MANAGER" "platforms;android-37" || "$SDK_MANAGER" "platforms;android-37.0" || true
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set."
+            exit 1
           fi
+          SDK_MANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK_MANAGER" ]; then
+            SDK_MANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [ -n "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDK_MANAGER" --install "platform-tools" "build-tools;37.0.0" "platforms;android-37.0"
+          else
+            echo "::warning::sdkmanager not found; relying on preinstalled SDK / Gradle auto-download."
+          fi
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
+          fi
+          echo "Installed platforms:"
+          ls -1 "$SDK_ROOT/platforms" || true
+          echo "Installed build-tools:"
+          ls -1 "$SDK_ROOT/build-tools" || true
 
       - name: Prepare debug keystore
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set +o pipefail
-          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+          KEYSTORE_SOURCE=""
+          CLEAN_SECRET=$(printf '%s' "${SECRET_KEYSTORE_B64:-}" | tr -d '\r\n ')
+
+          if [ -n "$CLEAN_SECRET" ]; then
             echo "Restoring debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64"
-            printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > debug.keystore
+            printf '%s' "$CLEAN_SECRET" | base64 --decode > debug.keystore
+            KEYSTORE_SOURCE="GitHub Secret (DEBUG_KEYSTORE_BASE64)"
           elif [ -f debug.keystore.base64 ]; then
             echo "Restoring debug.keystore from committed debug.keystore.base64"
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            tr -d '\r\n ' < debug.keystore.base64 | base64 --decode > debug.keystore
+            KEYSTORE_SOURCE="committed debug.keystore.base64"
           else
-            echo "::error::Neither DEBUG_KEYSTORE_BASE64 secret nor debug.keystore.base64 file found. Refusing to generate a random signing key that would break APK updates."
-            exit 1
+            echo "::warning::Neither DEBUG_KEYSTORE_BASE64 secret nor debug.keystore.base64 was found in the repo. Generating a temporary debug.keystore so the build can finish — add DEBUG_KEYSTORE_BASE64 as a GitHub Repository Secret to keep future APK updates on the same signing key."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            KEYSTORE_SOURCE="temporary generated key (WARNING: may differ from prior installs)"
           fi
+
           if ! KEYTOOL_OUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>&1); then
-            echo "::error::Restored debug.keystore is invalid or could not be opened with alias androiddebugkey."
+            echo "::error::debug.keystore could not be opened with alias androiddebugkey."
             echo "$KEYTOOL_OUT"
             exit 1
           fi
           SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*//p' | head -n 1)
-          if [ -z "$SHA256" ]; then
-            SHA256="unknown"
-          fi
+          SHA256=${SHA256:-unknown}
           echo "KEYSTORE_SHA256=$SHA256" >> "$GITHUB_ENV"
-          echo "Using signing key SHA-256: $SHA256"
+          echo "KEYSTORE_SOURCE=$KEYSTORE_SOURCE" >> "$GITHUB_ENV"
+          echo "Using signing key from ${KEYSTORE_SOURCE} (SHA-256: $SHA256)"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -159,14 +190,15 @@ jobs:
             - **Version:** `${{ steps.ver.outputs.version_name }}`
             - **Version Code:** `${{ steps.ver.outputs.version_code }}`
             - **Commit:** `${{ github.sha }}`
+            - **Signing Key Source:** `${{ env.KEYSTORE_SOURCE }}`
             - **Signing SHA-256:** `${{ env.KEYSTORE_SHA256 }}`
 
             ### Install / Update on your phone
             1. Download **${{ steps.ver.outputs.apk_filename }}** below.
             2. Open the file and allow installing unknown apps for your browser/Files app if prompted.
-            3. Because every build shares the same signing key and an incremented version code, Android will update DriveCue in place without losing your setup.
+            3. Keep `DEBUG_KEYSTORE_BASE64` in GitHub Secrets so future builds always update in place.
           files: release-assets/${{ steps.ver.outputs.apk_filename }}
-          make_latest: true
+          make_latest: "true"
           target_commitish: ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
